@@ -1,18 +1,39 @@
 # API reference
 
-All endpoints return JSON. There is no authentication; put the bridge behind
-your ingress or service mesh if it is reachable from untrusted networks.
+All endpoints return JSON. Base URL in the examples: `http://localhost:8080`.
 
-Base URL in the examples: `http://localhost:8080`.
+## Authentication
+
+The API is open until a credential is configured, and the bridge logs a
+warning at startup while it is. Once configured:
+
+| Credential | Header | Grants |
+|------------|--------|--------|
+| API key with the `ingest` role | `Authorization: Bearer <key>` or `X-API-Key: <key>` | `POST /api/v1/events` |
+| API key with the `read` role | same | every `GET` under `/api/v1` except health |
+| API key with the `admin` role | same | both |
+| GitHub-style HMAC-SHA256 signature | `X-Hub-Signature-256: sha256=<hex>` over the raw body | `POST /api/v1/events` |
+| Generic HMAC-SHA256 signature | `X-Bridge-Signature-256: sha256=<hex>` over the raw body | `POST /api/v1/events` |
+| GitLab shared token | `X-Gitlab-Token: <token>` | `POST /api/v1/events` |
+
+Each key belongs to a tenant; everything it writes and reads is scoped to
+that tenant. Missing or wrong credentials answer `401 unauthorized`; a valid
+key without the needed role answers `403 forbidden`. `/api/v1/health` and
+`/metrics` never require authentication. When a per-client rate limit is
+configured, excess requests answer `429 rate_limited` with a `Retry-After`
+header. See [configuration.md](configuration.md#authentication).
 
 ## Endpoints
 
 | Method | Path | Purpose |
 |--------|------|---------|
 | `POST` | `/api/v1/events` | Ingest a CDEvent |
+| `POST` | `/api/v1/webhooks/{adapter}` | Ingest a tool's native webhook (`github`, `gitlab`, `argocd`, `flux`, `simple`) |
+| `GET` | `/api/v1/webhooks` | List the available adapters |
 | `GET` | `/api/v1/events/{eventId}` | Fetch a stored event |
-| `GET` | `/api/v1/deployments` | List deployments |
+| `GET` | `/api/v1/deployments` | List current deployments |
 | `GET` | `/api/v1/deployments/{service}` | Current deployment of a service |
+| `GET` | `/api/v1/deployments/{service}/history` | Deployment history of a service |
 | `GET` | `/api/v1/chain/{eventId}` | Event chain and root cause |
 | `GET` | `/api/v1/health` | Health check |
 | `GET` | `/metrics` | Prometheus metrics |
@@ -22,7 +43,22 @@ dashboards can call the read endpoints.
 
 ## POST /api/v1/events
 
-Accepts one CDEvent per request. The body is limited to 1 MiB.
+Accepts one CDEvent per request in any of three framings. The body is limited
+to 1 MiB.
+
+| Framing | How it is recognized |
+|---------|----------------------|
+| Plain CDEvent JSON | Default |
+| CloudEvents binary mode | `ce-id`, `ce-type`, `ce-source`, `ce-time`, `ce-subject` headers; the body is the CDEvent, and header values fill any context field the body omits |
+| CloudEvents structured mode | `Content-Type: application/cloudevents+json`; the envelope's `data` member is the CDEvent |
+
+`context.specversion` is accepted as an alias of `context.version`.
+
+Ingestion is idempotent: an event id that was already stored answers
+`200 OK` with `"status": "duplicate"` and changes nothing, so producers can
+retry freely. Deployment events only replace the current deployment when
+their timestamp is newer than the one on record; an older event that arrives
+late is kept in the history but does not regress "current".
 
 ### What the bridge reads
 
@@ -99,17 +135,82 @@ curl -X POST http://localhost:8080/api/v1/events \
   "status": "accepted",
   "eventId": "evt-deployed-001",
   "eventType": "dev.cdevents.service.deployed.0.1.1",
-  "timestamp": "2026-01-15T10:30:00Z"
+  "timestamp": "2026-01-15T10:30:00Z",
+  "deployment": {
+    "service": "sample-app",
+    "environment": "production",
+    "version": "v1.0.0",
+    "kind": "deployed",
+    "current": true
+  }
 }
 ```
+
+`deployment`, `incident` or `change` is present when the event produced that
+kind of record. `current` is false when the deployment was recorded in the
+history but an even newer deployment already exists.
+
+`200 OK` with `"status": "duplicate"` when the event id was already stored.
 
 | Status | `error` | When |
 |--------|---------|------|
 | `400` | `invalid_event` | Body is not valid JSON (or a timestamp is malformed) |
 | `400` | `validation_error` | A required field is missing; `message` names it |
 | `400` | `invalid_request` | Body could not be read |
+| `401` | `unauthorized` | Authentication is configured and no valid key or signature was presented |
+| `403` | `forbidden` | The key does not have the `ingest` role |
 | `413` | `payload_too_large` | Body exceeds 1 MiB |
+| `429` | `rate_limited` | Per-client rate limit exceeded |
 | `500` | `storage_error` | The storage backend failed |
+
+For deployment events the stored record also carries `kind` (`deployed`,
+`upgraded`, `rolledback`), `status`, `artifactId`, `artifactDigest`,
+`changeId`, and, when a previous deployment existed, `previousVersion`,
+`previousCommit` and a `compareUrl` for GitHub, GitLab, Bitbucket, Gitea and
+Azure DevOps repositories. `service.removed` deletes the current deployment
+for the service and environment; the history is kept.
+
+## POST /api/v1/webhooks/{adapter}
+
+Accepts a producer's own webhook payload and translates it into CDEvents, so
+deployments are tracked without changing the pipeline. Authentication is the
+same as for `/api/v1/events` (API key or webhook signature). Event ids are
+derived from the producer's identifiers, so a redelivered webhook is a
+duplicate, not a second deployment.
+
+| Adapter | Send it | Becomes `service.deployed` when | Becomes a failed-deployment change when |
+|---------|---------|-------------------------------|-----------------------------------------|
+| `github` | Repository webhook, event "Deployment statuses" (`X-GitHub-Event: deployment_status`) | `deployment_status.state` is `success` | state is `failure` or `error` |
+| `gitlab` | Project webhook, "Deployment events" (`X-Gitlab-Event: Deployment Hook`) | `status` is `success` | status is `failed` or `canceled` |
+| `argocd` | Notifications webhook service with the template in `examples/ci-integrations/argocd/notifications.yaml` | `phase` is `Succeeded` | phase is `Failed` or `Error` |
+| `flux` | notification-controller `generic` or `generic-hmac` Provider (`examples/ci-integrations/flux/provider.yaml`) | reason is `ReconciliationSucceeded`, `UpgradeSucceeded`, `InstallSucceeded` or `RollbackSucceeded` | reason is a `*Failed` reason |
+| `simple` | Any HTTP client | `status` is absent or `succeeded` | `status` is `failed` |
+
+The `simple` payload is a flat object: `service` and `environment` are
+required; `version`, `commit`, `repository`, `branch`, `pipelineId`,
+`pipelineUrl`, `deployer`, `author`, `timestamp`, `status`, `id` and `url` are
+optional.
+
+```bash
+curl -X POST http://localhost:8080/api/v1/webhooks/simple -H 'Content-Type: application/json' -d '{
+  "service": "checkout", "environment": "production", "version": "v2.4.0",
+  "commit": "a1b2c3d4", "repository": "github.com/org/checkout", "pipelineId": "9001", "deployer": "jenkins"
+}'
+```
+
+Responses:
+
+| Status | Body | When |
+|--------|------|------|
+| `201` | `{"status":"accepted","adapter":"github","accepted":1,"duplicates":0,"events":[...]}` | At least one event was stored; each entry has the same shape as a `POST /api/v1/events` response |
+| `200` | `{"status":"duplicate", ...}` | Every event in the payload had been seen before |
+| `200` | `{"status":"ignored","reason":"..."}` | The payload is valid but not a terminal deployment (ping, in-progress, unrelated event type) |
+| `400` | `invalid_webhook` | The body is not the expected payload |
+| `404` | `unknown_adapter` | No adapter with that name; the message lists the available ones |
+
+Failed deployments are stored as custom `dev.cdeventsx.<tool>-deployment.failed`
+events and appear as changes of kind `deployment`; they never replace the
+current deployment.
 
 ## GET /api/v1/deployments/{service}
 
@@ -156,9 +257,31 @@ curl http://localhost:8080/api/v1/deployments/sample-app?environment=production
 `404 Not Found` with `error: not_found` when nothing is recorded for the
 service (or for that environment).
 
+## GET /api/v1/deployments/{service}/history
+
+Lists every deployment recorded for a service in one environment, newest
+first, including deployments that were superseded or arrived late.
+
+| Query parameter | Default | Description |
+|-----------------|---------|-------------|
+| `environment` | environment of the latest deployment | Which environment's history to return |
+| `limit` | `50` | Maximum results, capped at `100` |
+
+```json
+{
+  "service": "sample-app",
+  "environment": "production",
+  "deployments": [ { "version": "v1.1.0", "previousVersion": "v1.0.0", "compareUrl": "https://github.com/demo/sample-app/compare/abc123def456...9f8e7d6", "...": "..." } ],
+  "total": 2,
+  "limit": 50
+}
+```
+
+`404 not_found` when the service has no deployment at all.
+
 ## GET /api/v1/deployments
 
-Lists deployment records, newest first.
+Lists current deployment records, newest first.
 
 | Query parameter | Default | Description |
 |-----------------|---------|-------------|
@@ -290,6 +413,7 @@ Prometheus text exposition. Bridge-specific series:
 ```
 cdevents_received_total{type="service.deployed"}        events accepted and stored, by short type
 cdevents_rejected_total{reason="validation"}            rejected events (parse, validation, payload_too_large, unreadable_body, storage)
+cdevents_duplicate_total                                replayed event ids ignored
 cdevents_processing_duration_seconds_bucket{le="0.01"}  histogram of parse+validate+store time
 ```
 

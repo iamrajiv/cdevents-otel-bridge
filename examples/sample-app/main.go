@@ -148,7 +148,7 @@ func initTracerProvider(ctx context.Context, endpoint, serviceName string, clien
 
 	res, err := resource.Merge(
 		resource.Default(),
-		resource.NewWithAttributes(semconv.SchemaURL,
+		resource.NewSchemaless(
 			semconv.ServiceName(serviceName),
 			semconv.ServiceVersion("demo"),
 		),

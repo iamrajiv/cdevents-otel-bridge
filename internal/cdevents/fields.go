@@ -5,7 +5,9 @@ This file holds the small, dependency-free helpers used to pull values out of
 the loosely typed subject.content and customData maps. CI/CD tools disagree
 about where metadata such as the commit SHA belongs, so every lookup accepts
 a list of candidate keys and a list of candidate maps and returns the first
-non-empty string it finds.
+non-empty string it finds. It also derives versions and digests from artifact
+identifiers in the common forms: "name:tag", "name@sha256:...",
+"pkg:type/name@version" and "name-v1.2.3".
 */
 package cdevents
 
@@ -124,5 +126,17 @@ func versionFromArtifactID(artifactID string) string {
 		return match[1]
 	}
 
+	return ""
+}
+
+func digestFromArtifactID(artifactID string) string {
+	at := strings.LastIndex(artifactID, "@")
+	if at < 0 || at >= len(artifactID)-1 {
+		return ""
+	}
+	digest := artifactID[at+1:]
+	if strings.HasPrefix(digest, "sha256:") || strings.HasPrefix(digest, "sha512:") {
+		return digest
+	}
 	return ""
 }

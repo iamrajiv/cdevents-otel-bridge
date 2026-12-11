@@ -194,6 +194,9 @@ func TestToDeployment(t *testing.T) {
 			Service:     "api-service",
 			Version:     "v1.2.3",
 			Environment: "production",
+			Kind:        models.DeploymentKindDeployed,
+			Status:      models.DeploymentStatusSucceeded,
+			ArtifactID:  "myorg/api-service:v1.2.3",
 			CommitSha:   "abc123def456",
 			Repository:  "github.com/myorg/myrepo",
 			Branch:      "main",
@@ -250,6 +253,27 @@ func TestToDeployment(t *testing.T) {
 		}
 		if d.ChainID != "chain-12345" {
 			t.Errorf("ChainID = %q, want chain-12345", d.ChainID)
+		}
+		if d.Kind != models.DeploymentKindDeployed || d.Status != models.DeploymentStatusSucceeded {
+			t.Errorf("Kind/Status = %q/%q", d.Kind, d.Status)
+		}
+	})
+
+	t.Run("rollback kind and digest", func(t *testing.T) {
+		event := mustParse(t, `{
+			"context": {"id": "e", "source": "s", "type": "dev.cdevents.service.rolledback.0.1.1", "timestamp": "2024-01-15T10:30:00Z"},
+			"subject": {"id": "svc", "type": "service", "content": {"artifactId": "registry.io/team/svc@sha256:0123abcd", "environment": {"id": "prod"}}},
+			"customData": {"changeId": "42"}
+		}`)
+		d := ToDeployment(event)
+		if d.Kind != models.DeploymentKindRolledback {
+			t.Errorf("Kind = %q, want rolledback", d.Kind)
+		}
+		if d.ArtifactDigest != "sha256:0123abcd" || d.Version != "sha256:0123abcd" {
+			t.Errorf("ArtifactDigest/Version = %q/%q", d.ArtifactDigest, d.Version)
+		}
+		if d.ChangeID != "42" {
+			t.Errorf("ChangeID = %q, want 42", d.ChangeID)
 		}
 	})
 
@@ -365,6 +389,48 @@ func TestToIncident(t *testing.T) {
 	}
 }
 
+func TestToChange(t *testing.T) {
+	event := mustParse(t, `{
+		"context": {"id": "flag-1", "source": "https://app.launchdarkly.com", "type": "dev.cdeventsx.launchdarkly-flag.changed.0.1.0", "timestamp": "2024-01-15T10:30:00Z"},
+		"subject": {"id": "checkout-v2", "type": "flag", "content": {"service": "checkout", "environment": "production", "description": "Turned on checkout-v2", "url": "https://app.launchdarkly.com/flags/checkout-v2"}},
+		"customData": {"actor": "dev@example.com"}
+	}`)
+
+	change := ToChange(event)
+	if change.Kind != models.ChangeKindFeatureFlag {
+		t.Errorf("Kind = %q, want feature_flag", change.Kind)
+	}
+	if change.Service != "checkout" || change.Environment != "production" || change.Actor != "dev@example.com" {
+		t.Errorf("unexpected change: %+v", change)
+	}
+	if change.Summary != "Turned on checkout-v2" || change.URL != "https://app.launchdarkly.com/flags/checkout-v2" {
+		t.Errorf("summary/url: %q %q", change.Summary, change.URL)
+	}
+	if change.Attributes["service"] != "checkout" {
+		t.Errorf("attributes should carry string fields: %v", change.Attributes)
+	}
+	if !event.IsCustom() || event.ShortType() != "launchdarkly-flag.changed" {
+		t.Errorf("custom type handling: %v %q", event.IsCustom(), event.ShortType())
+	}
+
+	config := mustParse(t, `{"context": {"id": "c", "type": "dev.cdeventsx.kubernetes-configmap.changed.0.1.0", "source": "k8s", "timestamp": "2024-01-15T10:30:00Z"},
+		"subject": {"id": "checkout-config", "type": "configmap"}, "customData": {"changeType": "config"}}`)
+	if ToChange(config).Kind != models.ChangeKindConfig {
+		t.Error("explicit changeType should win")
+	}
+	scale := mustParse(t, `{"context": {"id": "s", "type": "dev.cdeventsx.kubernetes-scale.changed.0.1.0", "source": "k8s", "timestamp": "2024-01-15T10:30:00Z"},
+		"subject": {"id": "checkout", "type": "deployment"}}`)
+	if ToChange(scale).Kind != models.ChangeKindScale {
+		t.Errorf("scale kind from type, got %q", ToChange(scale).Kind)
+	}
+	if ToChange(nil) != nil {
+		t.Error("nil event should give nil change")
+	}
+	if CustomType("bridge-verdict", "computed", "") != "dev.cdeventsx.bridge-verdict.computed.0.1.0" {
+		t.Error("CustomType format")
+	}
+}
+
 func TestToStoredEvent(t *testing.T) {
 	timestamp, _ := time.Parse(time.RFC3339, "2024-01-15T10:30:00Z")
 
@@ -402,6 +468,9 @@ func TestToStoredEvent(t *testing.T) {
 		}
 		if result.RawData["customData"] == nil || result.RawData["content"] == nil {
 			t.Errorf("RawData should carry content and customData: %v", result.RawData)
+		}
+		if result.Kind != KindServiceDeployed || result.Service != "api-service" {
+			t.Errorf("Kind/Service = %q/%q", result.Kind, result.Service)
 		}
 	})
 
@@ -479,6 +548,11 @@ func TestSummarize(t *testing.T) {
 			name:  "rollback",
 			input: `{"context": {"type": "dev.cdevents.service.rolledback.0.1.0"}, "subject": {"id": "api", "type": "service"}}`,
 			want:  "Rolled back api",
+		},
+		{
+			name:  "removed",
+			input: `{"context": {"type": "dev.cdevents.service.removed.0.1.0"}, "subject": {"id": "api", "type": "service", "content": {"environment": {"id": "prod"}}}}`,
+			want:  "Removed api from prod",
 		},
 		{
 			name: "pipeline finished with outcome",

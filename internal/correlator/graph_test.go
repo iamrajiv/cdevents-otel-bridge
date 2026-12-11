@@ -24,7 +24,7 @@ func TestTraverseChainRespectsDepthLimit(t *testing.T) {
 		if i > 0 {
 			event.Links = links(fmt.Sprintf("e%d", i-1))
 		}
-		if err := store.SaveEvent(ctx, event); err != nil {
+		if _, err := store.SaveEvent(ctx, event); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -49,11 +49,11 @@ func TestTraverseChainRespectsEventLimit(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		id := fmt.Sprintf("leaf%d", i)
 		root.Links = append(root.Links, models.Link{LinkType: "relatedTo", LinkID: id})
-		if err := store.SaveEvent(ctx, &cdevents.StoredEvent{ID: id, Timestamp: base}); err != nil {
+		if _, err := store.SaveEvent(ctx, &cdevents.StoredEvent{ID: id, Timestamp: base}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := store.SaveEvent(ctx, root); err != nil {
+	if _, err := store.SaveEvent(ctx, root); err != nil {
 		t.Fatal(err)
 	}
 

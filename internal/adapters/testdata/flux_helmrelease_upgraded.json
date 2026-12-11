@@ -1,0 +1,9 @@
+{
+  "involvedObject": {"kind": "HelmRelease", "namespace": "shop-staging", "name": "search", "apiVersion": "helm.toolkit.fluxcd.io/v2"},
+  "severity": "info",
+  "timestamp": "2026-01-15T15:00:00Z",
+  "message": "Helm upgrade succeeded for release shop-staging/search.v5 with chart search@6.5.4",
+  "reason": "UpgradeSucceeded",
+  "metadata": {"revision": "6.5.4"},
+  "reportingController": "helm-controller"
+}

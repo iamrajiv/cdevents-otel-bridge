@@ -1,0 +1,46 @@
+# Flux notification-controller resources that forward reconciliation events
+# for every Kustomization and HelmRelease in the cluster to the bridge's Flux
+# webhook adapter. The Provider signs each request with HMAC-SHA256 using the
+# token in the referenced Secret; configure the same value on the bridge as a
+# generic-sha256 webhook secret. Repeated reconciliations of the same revision
+# are deduplicated by the bridge, so only new revisions become deployments.
+# Add an "environment" entry to the Kustomization's or HelmRelease's
+# metadata via the Alert's eventMetadata to override the namespace fallback.
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Provider
+metadata:
+  name: cdevents-bridge
+  namespace: flux-system
+spec:
+  type: generic-hmac
+  address: http://cdevents-otel-bridge.cdevents-otel-bridge.svc.cluster.local:8080/api/v1/webhooks/flux
+  secretRef:
+    name: cdevents-bridge-webhook
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cdevents-bridge-webhook
+  namespace: flux-system
+type: Opaque
+stringData:
+  token: replace-with-the-bridge-generic-webhook-secret
+---
+apiVersion: notification.toolkit.fluxcd.io/v1beta3
+kind: Alert
+metadata:
+  name: cdevents-bridge-deployments
+  namespace: flux-system
+spec:
+  providerRef:
+    name: cdevents-bridge
+  eventSeverity: info
+  eventSources:
+    - kind: Kustomization
+      name: '*'
+      namespace: '*'
+    - kind: HelmRelease
+      name: '*'
+      namespace: '*'
+  eventMetadata:
+    environment: production

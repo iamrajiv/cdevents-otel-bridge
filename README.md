@@ -99,20 +99,31 @@ tp := sdktrace.NewTracerProvider(
 ```
 
 The processor reads `service.name` from the tracer provider's resource, asks
-the bridge for that service's current deployment and adds these attributes:
+the bridge for that service's current deployment and adds attributes named
+after the OpenTelemetry semantic conventions for deployments, version control
+and CI/CD:
 
 | Attribute | Source |
 |-----------|--------|
+| `deployment.environment.name` | `subject.content.environment.id` |
 | `deployment.id` | `subject.id` of the deployment event |
-| `deployment.version` | `subject.content.service.version` or parsed from `artifactId` |
-| `deployment.commit` | `commitSha` |
-| `deployment.environment` | `subject.content.environment.id` |
-| `deployment.pipeline_id` | `pipelineId` |
-| `deployment.repository` | `repository` |
-| `deployment.branch` | `branch` |
-| `deployment.deployed_at` | event timestamp (RFC 3339) |
-| `deployment.deployed_by` | `deployer` |
-| `deployment.event_id` | `context.id` of the deployment event |
+| `deployment.name` | service name |
+| `deployment.status` | `succeeded` |
+| `deployment.kind` | `deployed`, `upgraded` or `rolledback` |
+| `vcs.ref.head.revision` | `commitSha` |
+| `vcs.ref.head.name` | `branch` |
+| `vcs.repository.url.full`, `vcs.repository.name` | `repository` |
+| `vcs.change.id` | `changeId` (pull or merge request) |
+| `cicd.pipeline.run.id`, `cicd.pipeline.run.url.full` | `pipelineId`, `pipelineUrl` |
+| `artifact.version` | `subject.content.service.version` or parsed from `artifactId` |
+| `artifact.purl`, `artifact.hash` | `artifactId` when it is a purl, artifact digest |
+| `deployment.deployed_at`, `deployment.deployed_by` | event timestamp, `deployer` |
+| `deployment.age_seconds`, `deployment.recent` | time since the deployment; `recent` is true for 15 minutes by default, so a tail sampler can keep every trace right after a rollout |
+| `cdevents.event.id` | `context.id` of the deployment event |
+
+`otelbridge.WithLegacyAttributes()` also emits the pre-convention names
+(`deployment.version`, `deployment.commit`, `deployment.environment`, ...) for
+dashboards that still use them.
 
 Lookups are cached (30 s, 10 s for "not found") and bounded by a 500 ms
 timeout, so an unreachable bridge never fails or noticeably slows a request.
@@ -122,10 +133,12 @@ See [examples/sample-app](examples/sample-app) for a complete service.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/v1/events` | Ingest a CDEvent (`201 Created`) |
+| `POST` | `/api/v1/events` | Ingest a CDEvent as plain JSON or as a CloudEvent in binary or structured mode (`201 Created`, `200` for a replayed event id) |
+| `POST` | `/api/v1/webhooks/{adapter}` | Ingest a native webhook from `github`, `gitlab`, `argocd`, `flux` or the `simple` JSON shape |
 | `GET` | `/api/v1/events/{eventId}` | Fetch a stored event |
-| `GET` | `/api/v1/deployments` | List deployments (`environment`, `since`, `limit`) |
+| `GET` | `/api/v1/deployments` | List current deployments (`environment`, `since`, `limit`) |
 | `GET` | `/api/v1/deployments/{service}` | Current deployment of a service (`environment` optional; latest across environments when omitted) |
+| `GET` | `/api/v1/deployments/{service}/history` | Every deployment recorded for a service and environment, newest first |
 | `GET` | `/api/v1/chain/{eventId}` | Event chain and root cause for an event |
 | `GET` | `/api/v1/health` | Health with storage check (`503` when storage is down) |
 | `GET` | `/metrics` | Prometheus metrics |
@@ -147,8 +160,14 @@ Settings come from built-in defaults, an optional YAML file (`-config`), and
 | `BRIDGE_OTEL_ENDPOINT` | `localhost:4317` | OTLP gRPC endpoint |
 | `BRIDGE_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `BRIDGE_LOG_FORMAT` | `json` | `json` or `text` |
+| `BRIDGE_INGEST_API_KEYS` | | Comma-separated keys allowed to post events (`Authorization: Bearer` or `X-API-Key`) |
+| `BRIDGE_READ_API_KEYS` | | Comma-separated keys allowed to query |
+| `BRIDGE_GITHUB_WEBHOOK_SECRET`, `BRIDGE_WEBHOOK_SECRET`, `BRIDGE_GITLAB_WEBHOOK_TOKEN` | | Accept signed webhooks instead of an API key |
+| `BRIDGE_RATE_LIMIT_RPS` | `0` | Per-client requests per second, `0` disables |
 
-Everything else is in [docs/configuration.md](docs/configuration.md).
+Until a key or secret is configured the API is open, and the bridge logs a
+warning at startup. Everything else is in
+[docs/configuration.md](docs/configuration.md).
 
 ## Deploying
 
@@ -161,10 +180,22 @@ Everything else is in [docs/configuration.md](docs/configuration.md).
 
 ## Sending events from CI/CD
 
-Ready-made examples for Jenkins, GitHub Actions and Tekton live in
+The fastest route needs no pipeline changes: point your tool's existing
+webhook at a native adapter. GitHub deployment statuses, GitLab deployment
+hooks, Argo CD notifications and Flux events are translated into CDEvents
+automatically, and a `simple` adapter takes a flat JSON object for everything
+else:
+
+```bash
+curl -X POST http://localhost:8080/api/v1/webhooks/simple -H 'Content-Type: application/json' \
+  -d '{"service": "my-app", "environment": "production", "version": "v1.2.3", "commit": "abc123", "repository": "github.com/org/my-app"}'
+```
+
+For full control, emit CDEvents from the pipeline. Ready-made examples for
+Jenkins, GitHub Actions, Tekton, Argo CD and Flux live in
 [examples/ci-integrations](examples/ci-integrations), and
-[docs/ci-integration.md](docs/ci-integration.md) explains the event shape the
-bridge expects. The smallest useful event is:
+[docs/ci-integration.md](docs/ci-integration.md) explains both routes. The
+smallest useful CDEvent is:
 
 ```bash
 curl -X POST http://localhost:8080/api/v1/events -H 'Content-Type: application/json' -d '{

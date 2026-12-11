@@ -3,7 +3,7 @@ Unit tests for RedisStorage.
 
 Uses miniredis, an in-process Redis server, so the tests need no external
 service. Runs the shared conformance suite plus Redis-specific checks for
-TTL expiry, key escaping and connection failures.
+TTL expiry, key escaping, corrupt records and connection failures.
 */
 package storage
 
@@ -43,21 +43,29 @@ func TestRedisStorageTTL(t *testing.T) {
 	s, server := newTestRedis(t, time.Minute)
 	ctx := context.Background()
 
-	if err := s.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "prod", DeployedAt: time.Now()}); err != nil {
+	if _, err := s.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "prod", DeployedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveEvent(ctx, &cdevents.StoredEvent{ID: "e1", ChainID: "c1", Timestamp: time.Now()}); err != nil {
+	if _, err := s.SaveEvent(ctx, &cdevents.StoredEvent{ID: "e1", ChainID: "c1", Timestamp: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveIncident(ctx, &models.Incident{ID: "i1", DetectedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 
-	if ttl := server.TTL("deployment:svc:prod"); ttl != time.Minute {
-		t.Errorf("deployment TTL = %v, want 1m", ttl)
-	}
-	if ttl := server.TTL("event:e1"); ttl != time.Minute {
-		t.Errorf("event TTL = %v, want 1m", ttl)
-	}
-	if ttl := server.TTL("chain:c1"); ttl != time.Minute {
-		t.Errorf("chain TTL = %v, want 1m", ttl)
+	for _, key := range []string{
+		"t:default:deployment:svc:prod",
+		"t:default:deployment-ts:svc:prod",
+		"t:default:deployment-history:svc:prod",
+		"t:default:event:e1",
+		"t:default:events:by-time",
+		"t:default:chain:c1",
+		"t:default:incident:i1",
+		"t:default:incidents:by-time",
+	} {
+		if ttl := server.TTL(key); ttl != time.Minute {
+			t.Errorf("%s TTL = %v, want 1m", key, ttl)
+		}
 	}
 
 	server.FastForward(2 * time.Minute)
@@ -72,40 +80,52 @@ func TestRedisStorageTTL(t *testing.T) {
 	if err != nil || len(events) != 0 {
 		t.Errorf("expected empty chain after expiry, got %v, %v", events, err)
 	}
+	history, err := s.ListDeploymentHistory(ctx, "svc", "prod", 0)
+	if err != nil || len(history) != 0 {
+		t.Errorf("expected empty history after expiry, got %v, %v", history, err)
+	}
 }
 
 func TestRedisStorageNoTTL(t *testing.T) {
 	s, server := newTestRedis(t, 0)
 	ctx := context.Background()
 
-	if err := s.SaveEvent(ctx, &cdevents.StoredEvent{ID: "e1", ChainID: "c1", Timestamp: time.Now()}); err != nil {
+	if _, err := s.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "prod", DeployedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	if ttl := server.TTL("event:e1"); ttl != 0 {
-		t.Errorf("event TTL = %v, want none", ttl)
+	if _, err := s.SaveEvent(ctx, &cdevents.StoredEvent{ID: "e1", ChainID: "c1", Timestamp: time.Now()}); err != nil {
+		t.Fatal(err)
 	}
-	if ttl := server.TTL("chain:c1"); ttl != 0 {
-		t.Errorf("chain TTL = %v, want none", ttl)
+	for _, key := range []string{"t:default:deployment:svc:prod", "t:default:event:e1", "t:default:chain:c1"} {
+		if ttl := server.TTL(key); ttl != 0 {
+			t.Errorf("%s TTL = %v, want none", key, ttl)
+		}
 	}
 }
 
-func TestRedisStorageEscapesGlobCharacters(t *testing.T) {
+func TestRedisStorageEscapesKeyCharacters(t *testing.T) {
 	s, _ := newTestRedis(t, time.Hour)
 	ctx := context.Background()
 
-	if err := s.SaveDeployment(ctx, &models.Deployment{Service: "svc*", Environment: "prod", Version: "wild", DeployedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SaveDeployment(ctx, &models.Deployment{Service: "svcX", Environment: "prod", Version: "plain", DeployedAt: time.Now()}); err != nil {
-		t.Fatal(err)
+	for _, d := range []*models.Deployment{
+		{Service: "svc*", Environment: "prod", Version: "wild", DeployedAt: time.Now(), EventID: "a"},
+		{Service: "svcX", Environment: "prod", Version: "plain", DeployedAt: time.Now(), EventID: "b"},
+		{Service: "a:b", Environment: "c", Version: "colon-1", DeployedAt: time.Now(), EventID: "c"},
+		{Service: "a", Environment: "b:c", Version: "colon-2", DeployedAt: time.Now(), EventID: "d"},
+	} {
+		if _, err := s.SaveDeployment(ctx, d); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	got, err := s.GetLatestDeployment(ctx, "svc*")
-	if err != nil {
-		t.Fatalf("GetLatestDeployment failed: %v", err)
+	if err != nil || got.Version != "wild" {
+		t.Errorf("GetLatestDeployment(svc*) = %+v, %v", got, err)
 	}
-	if got.Version != "wild" {
-		t.Errorf("Version = %q, want wild", got.Version)
+	first, _ := s.GetDeployment(ctx, "a:b", "c")
+	second, _ := s.GetDeployment(ctx, "a", "b:c")
+	if first == nil || second == nil || first.Version != "colon-1" || second.Version != "colon-2" {
+		t.Errorf("colons in names must not collide: %+v / %+v", first, second)
 	}
 }
 
@@ -113,12 +133,12 @@ func TestRedisStorageCorruptRecord(t *testing.T) {
 	s, server := newTestRedis(t, time.Hour)
 	ctx := context.Background()
 
-	server.Set("deployment:svc:prod", "{not json")
+	server.Set("t:default:deployment:svc:prod", "{not json")
 	if _, err := s.GetDeployment(ctx, "svc", "prod"); err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("expected unmarshal error, got %v", err)
 	}
 
-	server.Set("event:bad", "{not json")
+	server.Set("t:default:event:bad", "{not json")
 	if _, err := s.GetEvent(ctx, "bad"); err == nil || errors.Is(err, ErrNotFound) {
 		t.Errorf("expected unmarshal error, got %v", err)
 	}
@@ -140,5 +160,8 @@ func TestRedisStorageConnectionFailures(t *testing.T) {
 	}
 	if _, err := s.ListDeployments(context.Background(), ListFilter{}); err == nil {
 		t.Error("expected ListDeployments to fail after server closed")
+	}
+	if _, err := s.SaveDeployment(context.Background(), &models.Deployment{Service: "svc", Environment: "prod", DeployedAt: time.Now()}); err == nil {
+		t.Error("expected SaveDeployment to fail after server closed")
 	}
 }

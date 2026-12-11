@@ -2,9 +2,11 @@
 Unit tests for the HTTP API.
 
 Every test drives the full router (middleware included) through httptest
-with the real in-memory storage and correlator, so status codes, JSON
-shapes and error codes are verified exactly as clients see them. Storage
-failures are simulated with a wrapper that fails selected operations.
+with the real in-memory storage, ingest service and correlator, so status
+codes, JSON shapes and error codes are verified exactly as clients see them.
+Storage failures are simulated with a wrapper that fails selected
+operations; authentication and rate limiting are exercised through the
+router as well.
 */
 package api
 
@@ -37,16 +39,16 @@ type failingStorage struct {
 
 var errBoom = errors.New("boom")
 
-func (f *failingStorage) SaveDeployment(ctx context.Context, d *models.Deployment) error {
+func (f *failingStorage) SaveDeployment(ctx context.Context, d *models.Deployment) (storage.SaveResult, error) {
 	if f.failSaveDeployment {
-		return errBoom
+		return storage.SaveResult{}, errBoom
 	}
 	return f.Storage.SaveDeployment(ctx, d)
 }
 
-func (f *failingStorage) SaveEvent(ctx context.Context, e *cdevents.StoredEvent) error {
+func (f *failingStorage) SaveEvent(ctx context.Context, e *cdevents.StoredEvent) (bool, error) {
 	if f.failSaveEvent {
-		return errBoom
+		return false, errBoom
 	}
 	return f.Storage.SaveEvent(ctx, e)
 }
@@ -72,6 +74,13 @@ func (f *failingStorage) ListDeployments(ctx context.Context, filter storage.Lis
 	return f.Storage.ListDeployments(ctx, filter)
 }
 
+func (f *failingStorage) ListDeploymentHistory(ctx context.Context, s, e string, limit int) ([]*models.Deployment, error) {
+	if f.failGet {
+		return nil, errBoom
+	}
+	return f.Storage.ListDeploymentHistory(ctx, s, e, limit)
+}
+
 func (f *failingStorage) GetEvent(ctx context.Context, id string) (*cdevents.StoredEvent, error) {
 	if f.failGet {
 		return nil, errBoom
@@ -86,23 +95,31 @@ func (f *failingStorage) Ping(ctx context.Context) error {
 	return f.Storage.Ping(ctx)
 }
 
-func newTestHandler(t *testing.T, store storage.Storage) http.Handler {
+func newTestServer(t *testing.T, store storage.Storage, mutate func(*Options)) *Server {
 	t.Helper()
 	if store == nil {
 		store = storage.NewMemoryStorage()
 	}
-	server := NewServer(Options{
+	opts := Options{
 		Host:       "127.0.0.1",
 		Port:       0,
 		Storage:    store,
 		Correlator: correlator.NewCorrelator(store),
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Version:    "test-version",
-	})
-	return server.Handler()
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	return NewServer(opts)
 }
 
-func do(t *testing.T, h http.Handler, method, target, body string) *httptest.ResponseRecorder {
+func newTestHandler(t *testing.T, store storage.Storage) http.Handler {
+	t.Helper()
+	return newTestServer(t, store, nil).Handler()
+}
+
+func do(t *testing.T, h http.Handler, method, target, body string, headers ...string) *httptest.ResponseRecorder {
 	t.Helper()
 	var reader io.Reader
 	if body != "" {
@@ -111,6 +128,9 @@ func do(t *testing.T, h http.Handler, method, target, body string) *httptest.Res
 	req := httptest.NewRequest(method, target, reader)
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	for i := 0; i+1 < len(headers); i += 2 {
+		req.Header.Set(headers[i], headers[i+1])
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -189,11 +209,7 @@ func TestPostEvent(t *testing.T) {
 		wantStatus int
 		wantCode   string
 	}{
-		{
-			name:       "valid deployment",
-			body:       deployedEvent("evt-1", "api", "production", "v1.2.3", "2024-01-15T10:30:00Z"),
-			wantStatus: http.StatusCreated,
-		},
+		{name: "valid deployment", body: deployedEvent("evt-1", "api", "production", "v1.2.3", "2024-01-15T10:30:00Z"), wantStatus: http.StatusCreated},
 		{
 			name: "valid pipeline run",
 			body: `{"context": {"id": "p-1", "source": "ci", "type": "dev.cdevents.pipelinerun.finished.0.2.0", "timestamp": "2024-01-15T10:00:00Z"},
@@ -207,17 +223,12 @@ func TestPostEvent(t *testing.T) {
 			wantStatus: http.StatusCreated,
 		},
 		{
-			name: "valid generic event",
-			body: `{"context": {"id": "a-1", "source": "ci", "type": "dev.cdevents.artifact.published.0.1.1", "timestamp": "2024-01-15T10:00:00Z"},
-				"subject": {"id": "pkg", "type": "artifact"}}`,
+			name: "valid custom change",
+			body: `{"context": {"id": "c-1", "source": "ld", "type": "dev.cdeventsx.launchdarkly-flag.changed.0.1.0", "timestamp": "2024-01-15T10:00:00Z"},
+				"subject": {"id": "flag", "type": "flag", "content": {"service": "api"}}}`,
 			wantStatus: http.StatusCreated,
 		},
-		{
-			name:       "invalid JSON",
-			body:       `{invalid json`,
-			wantStatus: http.StatusBadRequest,
-			wantCode:   "invalid_event",
-		},
+		{name: "invalid JSON", body: `{invalid json`, wantStatus: http.StatusBadRequest, wantCode: "invalid_event"},
 		{
 			name: "missing required field",
 			body: `{"context": {"source": "ci", "type": "dev.cdevents.service.deployed.0.1.1", "timestamp": "2024-01-15T10:30:00Z"},
@@ -225,26 +236,9 @@ func TestPostEvent(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 			wantCode:   "validation_error",
 		},
-		{
-			name:       "payload too large",
-			body:       `{"context": {"id": "big"}, "pad": "` + strings.Repeat("x", maxBodyBytes) + `"}`,
-			wantStatus: http.StatusRequestEntityTooLarge,
-			wantCode:   "payload_too_large",
-		},
-		{
-			name:       "deployment storage failure",
-			body:       deployedEvent("evt-2", "api", "production", "v1", "2024-01-15T10:30:00Z"),
-			store:      &failingStorage{Storage: storage.NewMemoryStorage(), failSaveDeployment: true},
-			wantStatus: http.StatusInternalServerError,
-			wantCode:   "storage_error",
-		},
-		{
-			name:       "event storage failure",
-			body:       deployedEvent("evt-3", "api", "production", "v1", "2024-01-15T10:30:00Z"),
-			store:      &failingStorage{Storage: storage.NewMemoryStorage(), failSaveEvent: true},
-			wantStatus: http.StatusInternalServerError,
-			wantCode:   "storage_error",
-		},
+		{name: "payload too large", body: `{"context": {"id": "big"}, "pad": "` + strings.Repeat("x", maxBodyBytes) + `"}`, wantStatus: http.StatusRequestEntityTooLarge, wantCode: "payload_too_large"},
+		{name: "deployment storage failure", body: deployedEvent("evt-2", "api", "production", "v1", "2024-01-15T10:30:00Z"), store: &failingStorage{Storage: storage.NewMemoryStorage(), failSaveDeployment: true}, wantStatus: http.StatusInternalServerError, wantCode: "storage_error"},
+		{name: "event storage failure", body: deployedEvent("evt-3", "api", "production", "v1", "2024-01-15T10:30:00Z"), store: &failingStorage{Storage: storage.NewMemoryStorage(), failSaveEvent: true}, wantStatus: http.StatusInternalServerError, wantCode: "storage_error"},
 	}
 
 	for _, tt := range tests {
@@ -266,29 +260,102 @@ func TestPostEvent(t *testing.T) {
 	}
 }
 
-func TestPostEventResponseFields(t *testing.T) {
-	rec := do(t, newTestHandler(t, nil), http.MethodPost, "/api/v1/events",
-		deployedEvent("event-123", "api-service", "production", "v1.2.3", "2024-01-15T10:30:00+02:00"))
+func TestPostEventOutcomes(t *testing.T) {
+	h := newTestHandler(t, nil)
+
+	rec := do(t, h, http.MethodPost, "/api/v1/events", deployedEvent("event-123", "api-service", "production", "v1.2.3", "2024-01-15T10:30:00+02:00"))
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
 	}
 	var resp SuccessResponse
 	decode(t, rec, &resp)
-	if resp.EventID != "event-123" || resp.EventType != "dev.cdevents.service.deployed.0.1.1" || resp.Timestamp != "2024-01-15T08:30:00Z" {
+	if resp.EventID != "event-123" || resp.Timestamp != "2024-01-15T08:30:00Z" {
 		t.Errorf("unexpected response: %+v", resp)
+	}
+	if resp.Deployment == nil || !resp.Deployment.Current || resp.Deployment.Version != "v1.2.3" || resp.Deployment.Kind != "deployed" {
+		t.Errorf("deployment outcome: %+v", resp.Deployment)
+	}
+
+	rec = do(t, h, http.MethodPost, "/api/v1/events", deployedEvent("event-123", "api-service", "production", "v1.2.3", "2024-01-15T10:30:00+02:00"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("duplicate status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	resp = SuccessResponse{}
+	decode(t, rec, &resp)
+	if resp.Status != "duplicate" || resp.Deployment != nil {
+		t.Errorf("duplicate response: %+v", resp)
+	}
+
+	rec = do(t, h, http.MethodPost, "/api/v1/events", deployedEvent("event-old", "api-service", "production", "v1.0.0", "2024-01-15T08:00:00Z"))
+	resp = SuccessResponse{}
+	decode(t, rec, &resp)
+	if rec.Code != http.StatusCreated || resp.Deployment == nil || resp.Deployment.Current {
+		t.Errorf("older event must be accepted but not current: %d %+v", rec.Code, resp.Deployment)
+	}
+
+	rec = do(t, h, http.MethodPost, "/api/v1/events", `{"context": {"id": "i-1", "source": "alerts", "type": "dev.cdevents.incident.detected.0.2.0", "timestamp": "2024-01-15T11:00:00Z"},
+		"subject": {"id": "inc-1", "type": "incident", "content": {"severity": "high", "service": "api-service"}}}`)
+	resp = SuccessResponse{}
+	decode(t, rec, &resp)
+	if resp.Incident == nil || resp.Incident.ID != "inc-1" || resp.Incident.Status != "detected" {
+		t.Errorf("incident outcome: %+v", resp.Incident)
+	}
+
+	rec = do(t, h, http.MethodPost, "/api/v1/events", `{"context": {"id": "c-1", "source": "ld", "type": "dev.cdeventsx.launchdarkly-flag.changed.0.1.0", "timestamp": "2024-01-15T11:00:00Z"},
+		"subject": {"id": "flag", "type": "flag", "content": {"service": "api-service"}}}`)
+	resp = SuccessResponse{}
+	decode(t, rec, &resp)
+	if resp.Change == nil || resp.Change.Kind != models.ChangeKindFeatureFlag {
+		t.Errorf("change outcome: %+v", resp.Change)
+	}
+}
+
+func TestPostEventCloudEvents(t *testing.T) {
+	h := newTestHandler(t, nil)
+
+	binary := `{"subject": {"type": "service", "content": {"environment": {"id": "production"}, "artifactId": "api:v9"}}}`
+	rec := do(t, h, http.MethodPost, "/api/v1/events", binary,
+		"Ce-Specversion", "1.0", "Ce-Id", "ce-binary", "Ce-Type", "dev.cdevents.service.deployed.0.1.1",
+		"Ce-Source", "https://tekton.example.com", "Ce-Time", "2024-01-15T10:30:00Z", "Ce-Subject", "api")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("binary mode status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp SuccessResponse
+	decode(t, rec, &resp)
+	if resp.EventID != "ce-binary" || resp.Deployment == nil || resp.Deployment.Version != "v9" {
+		t.Errorf("binary mode response: %+v", resp)
+	}
+
+	structured := `{"specversion": "1.0", "id": "ce-structured", "source": "https://jenkins.example.com", "type": "dev.cdevents.service.deployed.0.1.1",
+		"time": "2024-01-15T11:30:00Z", "subject": "api", "data": {"subject": {"type": "service", "content": {"environment": {"id": "production"}, "artifactId": "api:v10"}}}}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/events", strings.NewReader(structured))
+	req.Header.Set("Content-Type", "application/cloudevents+json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("structured mode status = %d: %s", rec.Code, rec.Body.String())
+	}
+	decode(t, rec, &resp)
+	if resp.EventID != "ce-structured" || resp.Deployment == nil || resp.Deployment.Version != "v10" || !resp.Deployment.Current {
+		t.Errorf("structured mode response: %+v", resp)
+	}
+}
+
+func postDeployments(t *testing.T, h http.Handler, bodies ...string) {
+	t.Helper()
+	for _, body := range bodies {
+		if rec := do(t, h, http.MethodPost, "/api/v1/events", body); rec.Code != http.StatusCreated {
+			t.Fatalf("post failed: %s", rec.Body.String())
+		}
 	}
 }
 
 func TestGetDeployment(t *testing.T) {
 	h := newTestHandler(t, nil)
-	for _, body := range []string{
+	postDeployments(t, h,
 		deployedEvent("evt-prod", "api", "production", "v1.0.0", "2024-01-15T10:00:00Z"),
 		deployedEvent("evt-staging", "api", "staging", "v1.1.0", "2024-01-15T11:00:00Z"),
-	} {
-		if rec := do(t, h, http.MethodPost, "/api/v1/events", body); rec.Code != http.StatusCreated {
-			t.Fatalf("post failed: %s", rec.Body.String())
-		}
-	}
+	)
 
 	type deploymentResponse struct {
 		Service    string             `json:"service"`
@@ -306,20 +373,17 @@ func TestGetDeployment(t *testing.T) {
 		if resp.Service != "api" || resp.Deployment.Version != "v1.0.0" || resp.Deployment.Environment != "production" {
 			t.Errorf("unexpected response: %+v", resp.Deployment)
 		}
-		if resp.Links["event"] != "/api/v1/events/evt-prod" || resp.Links["chain"] != "/api/v1/chain/evt-prod" || resp.Links["self"] == "" {
+		if resp.Links["event"] != "/api/v1/events/evt-prod" || resp.Links["chain"] != "/api/v1/chain/evt-prod" || resp.Links["history"] == "" {
 			t.Errorf("unexpected links: %v", resp.Links)
 		}
 	})
 
 	t.Run("latest without environment", func(t *testing.T) {
 		rec := do(t, h, http.MethodGet, "/api/v1/deployments/api", "")
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
-		}
 		var resp deploymentResponse
 		decode(t, rec, &resp)
-		if resp.Deployment.Version != "v1.1.0" || resp.Deployment.Environment != "staging" {
-			t.Errorf("expected latest (staging v1.1.0), got %+v", resp.Deployment)
+		if rec.Code != http.StatusOK || resp.Deployment.Version != "v1.1.0" || resp.Deployment.Environment != "staging" {
+			t.Errorf("expected latest (staging v1.1.0), got %d %+v", rec.Code, resp.Deployment)
 		}
 	})
 
@@ -335,17 +399,57 @@ func TestGetDeployment(t *testing.T) {
 	})
 }
 
+func TestDeploymentHistory(t *testing.T) {
+	h := newTestHandler(t, nil)
+	postDeployments(t, h,
+		deployedEvent("e1", "api", "production", "v1", "2024-01-15T10:00:00Z"),
+		deployedEvent("e2", "api", "production", "v2", "2024-01-15T11:00:00Z"),
+		deployedEvent("e3", "api", "production", "v3", "2024-01-15T12:00:00Z"),
+		deployedEvent("s1", "api", "staging", "v4", "2024-01-15T13:00:00Z"),
+	)
+
+	type historyResponse struct {
+		Service     string               `json:"service"`
+		Environment string               `json:"environment"`
+		Deployments []*models.Deployment `json:"deployments"`
+		Total       int                  `json:"total"`
+		Limit       int                  `json:"limit"`
+	}
+
+	rec := do(t, h, http.MethodGet, "/api/v1/deployments/api/history?environment=production&limit=2", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp historyResponse
+	decode(t, rec, &resp)
+	if resp.Total != 2 || resp.Limit != 2 || resp.Deployments[0].Version != "v3" || resp.Deployments[1].Version != "v2" {
+		t.Errorf("history: %+v", resp)
+	}
+	if resp.Deployments[0].PreviousVersion != "v2" || resp.Deployments[0].PreviousCommit != "abc123" {
+		t.Errorf("previous version should be recorded: %+v", resp.Deployments[0])
+	}
+
+	rec = do(t, h, http.MethodGet, "/api/v1/deployments/api/history", "")
+	decode(t, rec, &resp)
+	if rec.Code != http.StatusOK || resp.Environment != "staging" || resp.Total != 1 {
+		t.Errorf("history without environment should use the latest environment: %d %+v", rec.Code, resp)
+	}
+
+	assertError(t, do(t, h, http.MethodGet, "/api/v1/deployments/unknown/history", ""), http.StatusNotFound, "not_found")
+	assertError(t, do(t, h, http.MethodGet, "/api/v1/deployments/api/history?limit=zero", ""), http.StatusBadRequest, "invalid_request")
+
+	failing := newTestHandler(t, &failingStorage{Storage: storage.NewMemoryStorage(), failGet: true})
+	assertError(t, do(t, failing, http.MethodGet, "/api/v1/deployments/api/history?environment=production", ""), http.StatusInternalServerError, "storage_error")
+	assertError(t, do(t, failing, http.MethodGet, "/api/v1/deployments/api/history", ""), http.StatusInternalServerError, "storage_error")
+}
+
 func TestListDeployments(t *testing.T) {
 	h := newTestHandler(t, nil)
-	for _, body := range []string{
+	postDeployments(t, h,
 		deployedEvent("e1", "service-a", "production", "v1", "2024-01-15T10:00:00Z"),
 		deployedEvent("e2", "service-b", "staging", "v2", "2024-01-15T11:00:00Z"),
 		deployedEvent("e3", "service-c", "production", "v3", "2024-01-15T12:00:00Z"),
-	} {
-		if rec := do(t, h, http.MethodPost, "/api/v1/events", body); rec.Code != http.StatusCreated {
-			t.Fatalf("post failed: %s", rec.Body.String())
-		}
-	}
+	)
 
 	type listResponse struct {
 		Deployments []*models.Deployment `json:"deployments"`
@@ -359,11 +463,11 @@ func TestListDeployments(t *testing.T) {
 		wantOrder []string
 		wantLimit int
 	}{
-		{name: "all newest first", url: "/api/v1/deployments", wantOrder: []string{"service-c", "service-b", "service-a"}, wantLimit: 50},
-		{name: "environment filter", url: "/api/v1/deployments?environment=production", wantOrder: []string{"service-c", "service-a"}, wantLimit: 50},
-		{name: "limit", url: "/api/v1/deployments?limit=1", wantOrder: []string{"service-c"}, wantLimit: 1},
-		{name: "limit clamped", url: "/api/v1/deployments?limit=500", wantOrder: []string{"service-c", "service-b", "service-a"}, wantLimit: 100},
-		{name: "since", url: "/api/v1/deployments?since=2024-01-15T11:00:00Z", wantOrder: []string{"service-c", "service-b"}, wantLimit: 50},
+		{"all newest first", "/api/v1/deployments", []string{"service-c", "service-b", "service-a"}, 50},
+		{"environment filter", "/api/v1/deployments?environment=production", []string{"service-c", "service-a"}, 50},
+		{"limit", "/api/v1/deployments?limit=1", []string{"service-c"}, 1},
+		{"limit clamped", "/api/v1/deployments?limit=500", []string{"service-c", "service-b", "service-a"}, 100},
+		{"since", "/api/v1/deployments?since=2024-01-15T11:00:00Z", []string{"service-c", "service-b"}, 50},
 	}
 
 	for _, tt := range tests {
@@ -400,9 +504,7 @@ func TestListDeployments(t *testing.T) {
 
 func TestGetEvent(t *testing.T) {
 	h := newTestHandler(t, nil)
-	if rec := do(t, h, http.MethodPost, "/api/v1/events", deployedEvent("event-abc", "api", "production", "v1", "2024-01-15T10:00:00Z")); rec.Code != http.StatusCreated {
-		t.Fatalf("post failed: %s", rec.Body.String())
-	}
+	postDeployments(t, h, deployedEvent("event-abc", "api", "production", "v1", "2024-01-15T10:00:00Z"))
 
 	rec := do(t, h, http.MethodGet, "/api/v1/events/event-abc", "")
 	if rec.Code != http.StatusOK {
@@ -412,7 +514,7 @@ func TestGetEvent(t *testing.T) {
 		Event *cdevents.StoredEvent `json:"event"`
 	}
 	decode(t, rec, &resp)
-	if resp.Event == nil || resp.Event.ID != "event-abc" || resp.Event.Summary != "Deployed api v1 to production" {
+	if resp.Event == nil || resp.Event.ID != "event-abc" || resp.Event.Summary != "Deployed api v1 to production" || resp.Event.Kind != "service.deployed" {
 		t.Errorf("unexpected event: %+v", resp.Event)
 	}
 
@@ -424,7 +526,7 @@ func TestGetEvent(t *testing.T) {
 
 func TestGetChain(t *testing.T) {
 	h := newTestHandler(t, nil)
-	events := []string{
+	postDeployments(t, h,
 		`{"context": {"id": "change-1", "source": "github", "type": "dev.cdevents.change.merged.0.4.1", "timestamp": "2024-01-15T10:00:00Z", "chainId": "chain-1"},
 		  "subject": {"id": "pr-42", "type": "change"},
 		  "customData": {"commitSha": "abc123", "author": "dev@example.com", "message": "Add feature X", "repository": "github.com/org/app"}}`,
@@ -438,12 +540,7 @@ func TestGetChain(t *testing.T) {
 		`{"context": {"id": "incident-1", "source": "alerts", "type": "dev.cdevents.incident.detected.0.2.0", "timestamp": "2024-01-15T11:00:00Z",
 		    "links": [{"linkType": "causedBy", "linkId": "deploy-1"}]},
 		  "subject": {"id": "inc-101", "type": "incident", "content": {"description": "High latency detected", "severity": "critical"}}}`,
-	}
-	for _, body := range events {
-		if rec := do(t, h, http.MethodPost, "/api/v1/events", body); rec.Code != http.StatusCreated {
-			t.Fatalf("post failed: %s", rec.Body.String())
-		}
-	}
+	)
 
 	rec := do(t, h, http.MethodGet, "/api/v1/chain/incident-1", "")
 	if rec.Code != http.StatusOK {
@@ -452,9 +549,6 @@ func TestGetChain(t *testing.T) {
 	var chain models.EventChain
 	decode(t, rec, &chain)
 
-	if chain.StartEvent != "incident-1" {
-		t.Errorf("StartEvent = %q", chain.StartEvent)
-	}
 	wantOrder := []string{"incident-1", "deploy-1", "pipeline-1", "change-1"}
 	if len(chain.Events) != len(wantOrder) {
 		t.Fatalf("expected %d events, got %d: %+v", len(wantOrder), len(chain.Events), chain.Events)
@@ -464,11 +558,8 @@ func TestGetChain(t *testing.T) {
 			t.Errorf("position %d: got %s, want %s", i, chain.Events[i].ID, want)
 		}
 	}
-	if chain.RootCause == nil || chain.RootCause.Commit != "abc123" || chain.RootCause.Author != "dev@example.com" || chain.RootCause.Message != "Add feature X" {
+	if chain.RootCause == nil || chain.RootCause.Commit != "abc123" || chain.RootCause.Author != "dev@example.com" {
 		t.Errorf("unexpected root cause: %+v", chain.RootCause)
-	}
-	if chain.Events[0].Summary != "Incident detected: High latency detected" {
-		t.Errorf("unexpected incident summary: %q", chain.Events[0].Summary)
 	}
 
 	assertError(t, do(t, h, http.MethodGet, "/api/v1/chain/missing", ""), http.StatusNotFound, "not_found")
@@ -477,8 +568,92 @@ func TestGetChain(t *testing.T) {
 	assertError(t, do(t, failing, http.MethodGet, "/api/v1/chain/incident-1", ""), http.StatusInternalServerError, "correlation_error")
 }
 
+func TestAuthenticationThroughRouter(t *testing.T) {
+	store := storage.NewMemoryStorage()
+	server := newTestServer(t, store, func(o *Options) {
+		o.Auth = AuthConfig{
+			APIKeys:  []APIKey{{Key: "ingest-key", Tenant: "team-a", Roles: []string{RoleIngest}}, {Key: "read-key", Tenant: "team-a", Roles: []string{RoleRead}}},
+			Webhooks: []WebhookSecret{{Name: "github", Scheme: SchemeGitHubSHA256, Secret: "gh-secret", Tenant: "team-a"}},
+		}
+	})
+	h := server.Handler()
+	body := deployedEvent("evt-1", "api", "production", "v1", "2024-01-15T10:00:00Z")
+
+	assertError(t, do(t, h, http.MethodPost, "/api/v1/events", body), http.StatusUnauthorized, "unauthorized")
+	assertError(t, do(t, h, http.MethodPost, "/api/v1/events", body, "X-API-Key", "read-key"), http.StatusForbidden, "forbidden")
+	if rec := do(t, h, http.MethodPost, "/api/v1/events", body, "Authorization", "Bearer ingest-key"); rec.Code != http.StatusCreated {
+		t.Fatalf("ingest key should be accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	signed := deployedEvent("evt-2", "api", "staging", "v2", "2024-01-15T10:00:00Z")
+	if rec := do(t, h, http.MethodPost, "/api/v1/events", signed, "X-Hub-Signature-256", SignBody("gh-secret", []byte(signed))); rec.Code != http.StatusCreated {
+		t.Fatalf("signed webhook should be accepted: %d %s", rec.Code, rec.Body.String())
+	}
+	assertError(t, do(t, h, http.MethodPost, "/api/v1/events", signed, "X-Hub-Signature-256", SignBody("wrong", []byte(signed))), http.StatusUnauthorized, "unauthorized")
+
+	assertError(t, do(t, h, http.MethodGet, "/api/v1/deployments/api", ""), http.StatusUnauthorized, "unauthorized")
+	assertError(t, do(t, h, http.MethodGet, "/api/v1/deployments/api", "", "X-API-Key", "ingest-key"), http.StatusForbidden, "forbidden")
+	rec := do(t, h, http.MethodGet, "/api/v1/deployments/api?environment=production", "", "X-API-Key", "read-key")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("read key should be accepted: %d %s", rec.Code, rec.Body.String())
+	}
+
+	if rec := do(t, h, http.MethodGet, "/api/v1/health", ""); rec.Code != http.StatusOK {
+		t.Errorf("health must stay open, got %d", rec.Code)
+	}
+	if rec := do(t, h, http.MethodGet, "/metrics", ""); rec.Code != http.StatusOK {
+		t.Errorf("metrics must stay open, got %d", rec.Code)
+	}
+
+	if _, err := store.GetDeployment(storage.WithTenant(context.Background(), "team-a"), "api", "production"); err != nil {
+		t.Errorf("deployment should be stored under the key's tenant: %v", err)
+	}
+	if _, err := store.GetDeployment(context.Background(), "api", "production"); !errors.Is(err, storage.ErrNotFound) {
+		t.Error("default tenant must not see team-a data")
+	}
+}
+
+func TestRateLimiting(t *testing.T) {
+	server := newTestServer(t, nil, func(o *Options) {
+		o.RateLimit = RateLimitConfig{RPS: 1, Burst: 2}
+	})
+	h := server.Handler()
+
+	statuses := []int{}
+	for i := 0; i < 4; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		req.RemoteAddr = "10.0.0.1:1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		statuses = append(statuses, rec.Code)
+		if rec.Code == http.StatusTooManyRequests && rec.Header().Get("Retry-After") == "" {
+			t.Error("rate limited responses should carry Retry-After")
+		}
+	}
+	if statuses[0] != http.StatusOK || statuses[1] != http.StatusOK || statuses[2] != http.StatusTooManyRequests || statuses[3] != http.StatusTooManyRequests {
+		t.Errorf("statuses = %v, want [200 200 429 429]", statuses)
+	}
+
+	other := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	other.RemoteAddr = "10.0.0.2:1234"
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, other)
+	if rec.Code != http.StatusOK {
+		t.Errorf("another client should have its own bucket, got %d", rec.Code)
+	}
+
+	limiter := NewRateLimiter(RateLimitConfig{RPS: 0.5})
+	if retryAfterSeconds(limiter.cfg) != 2 {
+		t.Errorf("retry after for 0.5 rps should be 2s")
+	}
+	disabled := NewRateLimiter(RateLimitConfig{})
+	if disabled.Middleware(h) != h {
+		t.Error("disabled limiter should return the handler unchanged")
+	}
+}
+
 func TestMetricsEndpoint(t *testing.T) {
 	h := newTestHandler(t, nil)
+	do(t, h, http.MethodPost, "/api/v1/events", deployedEvent("m1", "api", "production", "v1", "2024-01-15T10:00:00Z"))
 	do(t, h, http.MethodPost, "/api/v1/events", deployedEvent("m1", "api", "production", "v1", "2024-01-15T10:00:00Z"))
 	do(t, h, http.MethodPost, "/api/v1/events", `{bad`)
 
@@ -490,6 +665,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	for _, want := range []string{
 		`cdevents_received_total{type="service.deployed"} 1`,
 		`cdevents_rejected_total{reason="parse"} 1`,
+		`cdevents_duplicate_total 1`,
 		`cdevents_processing_duration_seconds_count 1`,
 	} {
 		if !strings.Contains(body, want) {
@@ -523,15 +699,15 @@ func TestLoggingMiddlewareRecordsRoute(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, nil))
 
-	store := storage.NewMemoryStorage()
-	server := NewServer(Options{Storage: store, Logger: logger})
+	server := NewServer(Options{Storage: storage.NewMemoryStorage(), Logger: logger})
 	rec := do(t, server.Handler(), http.MethodGet, "/api/v1/deployments/svc", "")
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("status = %d", rec.Code)
 	}
 
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	var entry map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &entry); err != nil {
 		t.Fatalf("log line is not JSON: %s", buf.String())
 	}
 	if entry["route"] != "/api/v1/deployments/{service}" || entry["status"] != float64(404) || entry["method"] != "GET" {

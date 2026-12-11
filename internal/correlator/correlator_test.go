@@ -26,7 +26,7 @@ func newCorrelatorWith(t *testing.T, events ...*cdevents.StoredEvent) *Correlato
 	t.Helper()
 	store := storage.NewMemoryStorage()
 	for _, event := range events {
-		if err := store.SaveEvent(context.Background(), event); err != nil {
+		if _, err := store.SaveEvent(context.Background(), event); err != nil {
 			t.Fatalf("failed to save event: %v", err)
 		}
 	}
@@ -288,8 +288,8 @@ func (f *failingStorage) GetEventsByChain(ctx context.Context, chainID string) (
 func TestBuildChainPropagatesStorageErrors(t *testing.T) {
 	store := storage.NewMemoryStorage()
 	ctx := context.Background()
-	_ = store.SaveEvent(ctx, &cdevents.StoredEvent{ID: "a", Type: "dev.cdevents.service.deployed.0.1.1", Timestamp: base, ChainID: "c", Links: links("b")})
-	_ = store.SaveEvent(ctx, &cdevents.StoredEvent{ID: "b", Type: "dev.cdevents.change.merged.0.4.1", Timestamp: base})
+	_, _ = store.SaveEvent(ctx, &cdevents.StoredEvent{ID: "a", Type: "dev.cdevents.service.deployed.0.1.1", Timestamp: base, ChainID: "c", Links: links("b")})
+	_, _ = store.SaveEvent(ctx, &cdevents.StoredEvent{ID: "b", Type: "dev.cdevents.change.merged.0.4.1", Timestamp: base})
 
 	linkFail := NewCorrelator(&failingStorage{Storage: store, failOn: "b"})
 	if _, err := linkFail.BuildChain(ctx, "a"); err == nil || errors.Is(err, storage.ErrNotFound) {

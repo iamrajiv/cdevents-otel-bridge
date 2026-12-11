@@ -2,7 +2,7 @@
 Unit tests for MemoryStorage.
 
 Runs the shared storage conformance suite and adds memory-specific checks
-for context cancellation handling.
+for context cancellation handling and tenant helpers.
 */
 package storage
 
@@ -27,28 +27,48 @@ func TestMemoryStorageHonorsCanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if err := s.SaveDeployment(ctx, &models.Deployment{Service: "svc"}); !errors.Is(err, context.Canceled) {
-		t.Errorf("SaveDeployment: expected context.Canceled, got %v", err)
+	checks := map[string]error{}
+	_, checks["SaveDeployment"] = s.SaveDeployment(ctx, &models.Deployment{Service: "svc"})
+	_, checks["GetDeployment"] = s.GetDeployment(ctx, "svc", "prod")
+	_, checks["GetLatestDeployment"] = s.GetLatestDeployment(ctx, "svc")
+	_, checks["ListDeployments"] = s.ListDeployments(ctx, ListFilter{})
+	_, checks["ListDeploymentHistory"] = s.ListDeploymentHistory(ctx, "svc", "prod", 0)
+	checks["DeleteDeployment"] = s.DeleteDeployment(ctx, "svc", "prod")
+	checks["UpdateDeploymentImpact"] = s.UpdateDeploymentImpact(ctx, "svc", "prod", "e", nil)
+	_, checks["SaveEvent"] = s.SaveEvent(ctx, &cdevents.StoredEvent{ID: "e"})
+	_, checks["GetEvent"] = s.GetEvent(ctx, "e")
+	_, checks["GetEventsByChain"] = s.GetEventsByChain(ctx, "c")
+	_, checks["ListEvents"] = s.ListEvents(ctx, EventFilter{})
+	checks["SaveIncident"] = s.SaveIncident(ctx, &models.Incident{ID: "i"})
+	_, checks["GetIncident"] = s.GetIncident(ctx, "i")
+	_, checks["ListIncidents"] = s.ListIncidents(ctx, IncidentFilter{})
+	checks["SaveChange"] = s.SaveChange(ctx, &models.Change{ID: "c"})
+	_, checks["ListChanges"] = s.ListChanges(ctx, ChangeFilter{})
+	checks["SaveDependencies"] = s.SaveDependencies(ctx, nil)
+	_, checks["ListDependencies"] = s.ListDependencies(ctx, "")
+	checks["SaveValidation"] = s.SaveValidation(ctx, &models.Validation{ID: "v"})
+	_, checks["GetValidation"] = s.GetValidation(ctx, "v")
+	checks["ScheduleImpactJob"] = s.ScheduleImpactJob(ctx, &models.ImpactJob{ID: "j"})
+	_, checks["DueImpactJobs"] = s.DueImpactJobs(ctx, base, 0)
+	checks["RemoveImpactJob"] = s.RemoveImpactJob(ctx, "j")
+	_, checks["Purge"] = s.Purge(ctx, base)
+	checks["Ping"] = s.Ping(ctx)
+
+	for name, err := range checks {
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("%s: expected context.Canceled, got %v", name, err)
+		}
 	}
-	if _, err := s.GetDeployment(ctx, "svc", "prod"); !errors.Is(err, context.Canceled) {
-		t.Errorf("GetDeployment: expected context.Canceled, got %v", err)
+}
+
+func TestTenantHelpers(t *testing.T) {
+	if TenantFrom(context.Background()) != DefaultTenant {
+		t.Error("background context should resolve to the default tenant")
 	}
-	if _, err := s.GetLatestDeployment(ctx, "svc"); !errors.Is(err, context.Canceled) {
-		t.Errorf("GetLatestDeployment: expected context.Canceled, got %v", err)
+	if TenantFrom(WithTenant(context.Background(), "  ")) != DefaultTenant {
+		t.Error("blank tenant should resolve to the default tenant")
 	}
-	if _, err := s.ListDeployments(ctx, ListFilter{}); !errors.Is(err, context.Canceled) {
-		t.Errorf("ListDeployments: expected context.Canceled, got %v", err)
-	}
-	if err := s.SaveEvent(ctx, &cdevents.StoredEvent{ID: "e"}); !errors.Is(err, context.Canceled) {
-		t.Errorf("SaveEvent: expected context.Canceled, got %v", err)
-	}
-	if _, err := s.GetEvent(ctx, "e"); !errors.Is(err, context.Canceled) {
-		t.Errorf("GetEvent: expected context.Canceled, got %v", err)
-	}
-	if _, err := s.GetEventsByChain(ctx, "c"); !errors.Is(err, context.Canceled) {
-		t.Errorf("GetEventsByChain: expected context.Canceled, got %v", err)
-	}
-	if err := s.Ping(ctx); !errors.Is(err, context.Canceled) {
-		t.Errorf("Ping: expected context.Canceled, got %v", err)
+	if TenantFrom(WithTenant(context.Background(), "acme")) != "acme" {
+		t.Error("tenant should round trip")
 	}
 }

@@ -1,0 +1,9 @@
+{
+  "involvedObject": {"kind": "Kustomization", "namespace": "shop-prod", "name": "cart", "uid": "b4c9", "apiVersion": "kustomize.toolkit.fluxcd.io/v1"},
+  "severity": "info",
+  "timestamp": "2026-01-15T14:00:00Z",
+  "message": "Reconciliation finished in 2.3s, next run in 10m0s",
+  "reason": "ReconciliationSucceeded",
+  "metadata": {"revision": "main@sha1:9f8e7d6c5b4a39281706f5e4d3c2b1a0f9e8d7c6", "environment": "production", "repository": "https://github.com/demo/cart-deploy"},
+  "reportingController": "kustomize-controller"
+}

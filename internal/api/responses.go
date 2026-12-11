@@ -19,11 +19,39 @@ type ErrorResponse struct {
 	Details any    `json:"details,omitempty"`
 }
 
+type DeploymentOutcome struct {
+	Service     string `json:"service"`
+	Environment string `json:"environment"`
+	Version     string `json:"version,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	Current     bool   `json:"current"`
+}
+
+type IncidentOutcome struct {
+	ID      string `json:"id"`
+	Service string `json:"service,omitempty"`
+	Status  string `json:"status"`
+}
+
+type ChangeOutcome struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Service string `json:"service,omitempty"`
+}
+
+const (
+	StatusAccepted  = "accepted"
+	StatusDuplicate = "duplicate"
+)
+
 type SuccessResponse struct {
-	Status    string `json:"status"`
-	EventID   string `json:"eventId,omitempty"`
-	EventType string `json:"eventType,omitempty"`
-	Timestamp string `json:"timestamp,omitempty"`
+	Status     string             `json:"status"`
+	EventID    string             `json:"eventId,omitempty"`
+	EventType  string             `json:"eventType,omitempty"`
+	Timestamp  string             `json:"timestamp,omitempty"`
+	Deployment *DeploymentOutcome `json:"deployment,omitempty"`
+	Incident   *IncidentOutcome   `json:"incident,omitempty"`
+	Change     *ChangeOutcome     `json:"change,omitempty"`
 }
 
 func respondJSON(w http.ResponseWriter, status int, data any) {

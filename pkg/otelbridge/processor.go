@@ -8,6 +8,11 @@ resolver for that service's current deployment and copies the deployment
 attributes onto the span. Lookups are bounded by LookupTimeout and detached
 from the span's own context, so a slow or unreachable bridge can delay a
 span by at most that timeout and never fails the traced operation.
+
+Two options shape the attribute set: WithLegacyAttributes also emits the
+pre-semantic-convention names, and WithRecentWindow adds
+deployment.age_seconds and deployment.recent so a tail sampler can keep every
+trace from the first minutes after a rollout.
 */
 package otelbridge
 
@@ -22,13 +27,19 @@ import (
 	semconv "go.opentelemetry.io/otel/semconv/v1.24.0"
 )
 
-const DefaultLookupTimeout = 500 * time.Millisecond
+const (
+	DefaultLookupTimeout = 500 * time.Millisecond
+	DefaultRecentWindow  = 15 * time.Minute
+)
 
 type SpanProcessor struct {
-	resolver    DeploymentResolver
-	serviceName string
-	timeout     time.Duration
-	logger      *slog.Logger
+	resolver     DeploymentResolver
+	serviceName  string
+	timeout      time.Duration
+	logger       *slog.Logger
+	legacy       bool
+	recentWindow time.Duration
+	now          func() time.Time
 }
 
 type ProcessorOption func(*SpanProcessor)
@@ -55,11 +66,25 @@ func WithLogger(logger *slog.Logger) ProcessorOption {
 	}
 }
 
+func WithLegacyAttributes() ProcessorOption {
+	return func(p *SpanProcessor) {
+		p.legacy = true
+	}
+}
+
+func WithRecentWindow(window time.Duration) ProcessorOption {
+	return func(p *SpanProcessor) {
+		p.recentWindow = window
+	}
+}
+
 func NewSpanProcessor(resolver DeploymentResolver, opts ...ProcessorOption) *SpanProcessor {
 	p := &SpanProcessor{
-		resolver: resolver,
-		timeout:  DefaultLookupTimeout,
-		logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		resolver:     resolver,
+		timeout:      DefaultLookupTimeout,
+		logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		recentWindow: DefaultRecentWindow,
+		now:          time.Now,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -91,7 +116,12 @@ func (p *SpanProcessor) OnStart(_ context.Context, span sdktrace.ReadWriteSpan) 
 		return
 	}
 
-	span.SetAttributes(Attributes(deployment)...)
+	attrs := Attributes(deployment)
+	if p.legacy {
+		attrs = append(attrs, LegacyAttributes(deployment)...)
+	}
+	attrs = append(attrs, AgeAttributes(deployment, p.now(), p.recentWindow)...)
+	span.SetAttributes(attrs...)
 }
 
 func (p *SpanProcessor) OnEnd(sdktrace.ReadOnlySpan) {}

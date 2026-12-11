@@ -177,6 +177,39 @@ func TestFullEventFlow(t *testing.T) {
 		}
 	})
 
+	t.Run("replayed event is a duplicate", func(t *testing.T) {
+		resp := ts.post(t, `{"context": {"version": "0.4.1", "id": "test-event-001", "source": "https://github.com/test/app", "type": "dev.cdevents.service.deployed.0.1.2", "timestamp": "2026-01-29T10:30:00Z"},
+			"subject": {"id": "svc-test-app-production", "type": "service", "content": {"environment": {"id": "production"}, "service": {"name": "test-app", "version": "1.0.0"}}}}`)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for duplicate, got %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		var dup map[string]any
+		decodeJSON(t, resp, &dup)
+		if dup["status"] != "duplicate" {
+			t.Errorf("expected duplicate status, got %v", dup)
+		}
+	})
+
+	t.Run("deployment history", func(t *testing.T) {
+		resp := ts.post(t, `{"context": {"version": "0.4.1", "id": "test-event-002", "source": "https://github.com/test/app", "type": "dev.cdevents.service.deployed.0.1.2", "timestamp": "2026-01-29T11:30:00Z"},
+			"subject": {"id": "svc-test-app-production", "type": "service", "content": {"environment": {"id": "production"}, "service": {"name": "test-app", "version": "1.1.0"}, "repository": "https://github.com/test/app", "commitSha": "def456"}}}`)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("expected 201, got %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		history := ts.get(t, "/api/v1/deployments/test-app/history?environment=production")
+		var hist struct {
+			Deployments []*models.Deployment `json:"deployments"`
+			Total       int                  `json:"total"`
+		}
+		decodeJSON(t, history, &hist)
+		if hist.Total != 2 || hist.Deployments[0].Version != "1.1.0" || hist.Deployments[0].PreviousVersion != "1.0.0" {
+			t.Errorf("unexpected history: %+v", hist)
+		}
+		if hist.Deployments[0].CompareURL != "https://github.com/test/app/compare/abc123...def456" {
+			t.Errorf("compare URL = %q", hist.Deployments[0].CompareURL)
+		}
+	})
+
 	t.Run("get event by id", func(t *testing.T) {
 		resp := ts.get(t, "/api/v1/events/test-event-001")
 		if resp.StatusCode != http.StatusOK {

@@ -1,0 +1,16 @@
+{
+  "application": "inventory",
+  "project": "shop",
+  "namespace": "shop-prod",
+  "environment": "production",
+  "revision": "0123456789abcdef0123456789abcdef01234567",
+  "repoURL": "https://github.com/demo/inventory-deploy",
+  "path": "overlays/prod",
+  "phase": "Succeeded",
+  "syncStatus": "Synced",
+  "healthStatus": "Healthy",
+  "message": "successfully synced",
+  "finishedAt": "2026-01-15T13:00:00Z",
+  "url": "https://argocd.example.com/applications/inventory",
+  "images": ["registry.example.com/shop/inventory:3.1.0"]
+}

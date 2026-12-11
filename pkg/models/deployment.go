@@ -2,9 +2,12 @@
 Package models defines the core data structures for the CDEvents-OTel Bridge.
 
 This file contains the Deployment and Link models. A Deployment records the
-release of a specific version of a service to an environment, including the
-source commit, the pipeline that produced it and the CDEvent it was derived
-from.
+release of a specific version of a service to an environment: what was
+deployed (artifact, version, commit), how (pipeline, deployer, kind), what it
+replaced (previous version and commit, compare URL) and, once evaluated, how
+it behaved (Impact). Kind distinguishes a first deployment from an upgrade or
+a rollback; Status is the outcome reported by the producer and is "succeeded"
+for every event that makes a version current.
 
 Link is the normalized representation of a CDEvents link. Producers in the
 wild send links in several shapes, so Link accepts all of the following when
@@ -26,22 +29,40 @@ import (
 	"time"
 )
 
+const (
+	DeploymentKindDeployed   = "deployed"
+	DeploymentKindUpgraded   = "upgraded"
+	DeploymentKindRolledback = "rolledback"
+
+	DeploymentStatusSucceeded = "succeeded"
+	DeploymentStatusFailed    = "failed"
+)
+
 type Deployment struct {
-	ID          string    `json:"id"`
-	Service     string    `json:"service"`
-	Version     string    `json:"version"`
-	Environment string    `json:"environment"`
-	CommitSha   string    `json:"commitSha"`
-	Repository  string    `json:"repository"`
-	Branch      string    `json:"branch,omitempty"`
-	Author      string    `json:"author,omitempty"`
-	PipelineID  string    `json:"pipelineId,omitempty"`
-	PipelineURL string    `json:"pipelineUrl,omitempty"`
-	DeployedAt  time.Time `json:"deployedAt"`
-	DeployedBy  string    `json:"deployedBy"`
-	EventID     string    `json:"eventId"`
-	ChainID     string    `json:"chainId,omitempty"`
-	Links       []Link    `json:"links,omitempty"`
+	ID              string    `json:"id"`
+	Service         string    `json:"service"`
+	Version         string    `json:"version"`
+	Environment     string    `json:"environment"`
+	Kind            string    `json:"kind,omitempty"`
+	Status          string    `json:"status,omitempty"`
+	ArtifactID      string    `json:"artifactId,omitempty"`
+	ArtifactDigest  string    `json:"artifactDigest,omitempty"`
+	CommitSha       string    `json:"commitSha"`
+	Repository      string    `json:"repository"`
+	Branch          string    `json:"branch,omitempty"`
+	Author          string    `json:"author,omitempty"`
+	ChangeID        string    `json:"changeId,omitempty"`
+	PipelineID      string    `json:"pipelineId,omitempty"`
+	PipelineURL     string    `json:"pipelineUrl,omitempty"`
+	DeployedAt      time.Time `json:"deployedAt"`
+	DeployedBy      string    `json:"deployedBy"`
+	EventID         string    `json:"eventId"`
+	ChainID         string    `json:"chainId,omitempty"`
+	Links           []Link    `json:"links,omitempty"`
+	PreviousVersion string    `json:"previousVersion,omitempty"`
+	PreviousCommit  string    `json:"previousCommit,omitempty"`
+	CompareURL      string    `json:"compareUrl,omitempty"`
+	Impact          *Impact   `json:"impact,omitempty"`
 }
 
 type Link struct {

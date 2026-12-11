@@ -20,8 +20,8 @@ func TestStorageResolver(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2024, 1, 15, 10, 0, 0, 0, time.UTC)
 
-	_ = store.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "staging", Version: "v2", DeployedAt: base.Add(time.Hour)})
-	_ = store.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "production", Version: "v1", DeployedAt: base})
+	_, _ = store.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "staging", Version: "v2", DeployedAt: base.Add(time.Hour)})
+	_, _ = store.SaveDeployment(ctx, &models.Deployment{Service: "svc", Environment: "production", Version: "v1", DeployedAt: base})
 
 	resolver := NewStorageResolver(store)
 

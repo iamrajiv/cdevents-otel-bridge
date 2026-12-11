@@ -8,6 +8,33 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Span attributes now follow the OpenTelemetry semantic conventions
+  (`deployment.environment.name`, `deployment.id`, `vcs.ref.head.revision`,
+  `vcs.repository.url.full`, `cicd.pipeline.run.id`, `artifact.version`, ...),
+  plus `deployment.age_seconds` and `deployment.recent` for deployment-aware
+  sampling; the previous names remain available with
+  `otelbridge.WithLegacyAttributes()` / `otel.legacyAttributes`.
+- CloudEvents binding for ingestion: binary mode (`ce-*` headers) and
+  structured mode (`application/cloudevents+json`); `context.specversion`
+  accepted as an alias of `context.version`.
+- Idempotent ingestion: a replayed event id answers `200 duplicate`; the
+  current deployment is compare-and-set on the event timestamp so late or
+  replayed older events never regress it; deployment history per service
+  and environment (`GET /api/v1/deployments/{service}/history`);
+  `service.removed` clears the current deployment; rollbacks record the
+  previous version, previous commit and a compare URL.
+- Authentication: API keys with `ingest`, `read` and `admin` roles and
+  per-key tenants, GitHub and generic HMAC-SHA256 webhook signatures,
+  GitLab shared tokens; per-client rate limiting with `Retry-After`.
+- Native webhook adapters at `POST /api/v1/webhooks/{adapter}` for GitHub
+  deployment statuses, GitLab deployment hooks, Argo CD notifications, Flux
+  notification-controller events and a flat `simple` JSON shape, with
+  deterministic event ids so redeliveries deduplicate and failed deployments
+  recorded as changes; Argo CD and Flux example manifests.
+- Storage records for incidents, non-deployment changes, service
+  dependencies, release-gate validations and scheduled impact analyses, all
+  tenant-scoped, on both the memory and Redis backends; `cdevents_duplicate_total`
+  metric.
 - HTTP ingestion of CDEvents (`POST /api/v1/events`) with validation of the
   required context and subject fields and a 1 MiB body limit.
 - Deployment records per service and environment, derived from

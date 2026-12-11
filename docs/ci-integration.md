@@ -1,7 +1,28 @@
 # CI/CD integration
 
-The bridge learns about deployments only from the events you send it. This
-guide shows what to send and where the ready-made pipeline snippets live.
+The bridge learns about deployments from the events you send it. There are
+two ways to send them: point your tool's existing webhook at one of the
+native adapters (no pipeline changes), or emit a CDEvent from the pipeline
+itself (full control over the fields). This guide covers both and where the
+ready-made snippets live.
+
+## Zero-change setup: native webhooks
+
+| Tool | What to configure | Endpoint |
+|------|-------------------|----------|
+| GitHub | Repository or organization webhook, content type `application/json`, event **Deployment statuses**, secret = a `github-sha256` webhook secret on the bridge. Use the Deployments API (or `actions/deploy` style workflows that create deployments) so `deployment_status` events exist. Put `{"service": "<name>"}` in the deployment payload when the service name differs from the repository name | `POST /api/v1/webhooks/github` |
+| GitLab | Project webhook with **Deployment events**, secret token = a `gitlab-token` webhook secret on the bridge | `POST /api/v1/webhooks/gitlab` |
+| Argo CD | Apply [examples/ci-integrations/argocd/notifications.yaml](../examples/ci-integrations/argocd/notifications.yaml); label applications with `environment=<env>` | `POST /api/v1/webhooks/argocd` |
+| Flux | Apply [examples/ci-integrations/flux/provider.yaml](../examples/ci-integrations/flux/provider.yaml) (generic-hmac Provider plus an Alert on Kustomizations and HelmReleases); the Provider token = a `generic-sha256` webhook secret on the bridge | `POST /api/v1/webhooks/flux` |
+| Anything else | One `curl` with `service`, `environment`, `version`, `commit` | `POST /api/v1/webhooks/simple` |
+
+Every adapter derives the event id from the tool's own identifiers, so
+redelivered webhooks and repeated Flux reconciliations are deduplicated.
+Failed deployments are recorded as changes and never replace the current
+deployment. See [api.md](api.md#post-apiv1webhooksadapter) for the exact
+mapping.
+
+## Full control: send a CDEvent
 
 ## The event to send after every deployment
 

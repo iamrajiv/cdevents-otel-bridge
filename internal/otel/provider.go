@@ -42,10 +42,7 @@ func NewTracerProvider(ctx context.Context, cfg Config, processors ...sdktrace.S
 		attrs = append(attrs, semconv.ServiceVersion(cfg.ServiceVersion))
 	}
 
-	res, err := resource.Merge(
-		resource.Default(),
-		resource.NewWithAttributes(semconv.SchemaURL, attrs...),
-	)
+	res, err := resource.Merge(resource.Default(), resource.NewSchemaless(attrs...))
 	if err != nil {
 		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
