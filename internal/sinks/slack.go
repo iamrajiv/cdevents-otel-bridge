@@ -43,5 +43,5 @@ func (s *Slack) Deliver(ctx context.Context, n *Notification) error {
 		b.WriteString(n.URL)
 		b.WriteString("|Details>")
 	}
-	return s.client.postJSON(ctx, s.opts.Name, s.opts.URL, nil, map[string]any{"text": b.String()})
+	return s.client.postJSON(ctx, s.opts.Name, s.opts.URL, nil, map[string]any{fieldText: b.String()})
 }

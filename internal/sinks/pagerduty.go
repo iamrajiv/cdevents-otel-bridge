@@ -42,12 +42,12 @@ func (p *PagerDuty) Name() string { return p.opts.Name }
 
 func (p *PagerDuty) Deliver(ctx context.Context, n *Notification) error {
 	details := map[string]any{
-		"kind":        n.Kind,
-		"service":     n.Service,
-		"environment": n.Environment,
+		"kind":           n.Kind,
+		fieldService:     n.Service,
+		fieldEnvironment: n.Environment,
 	}
 	if n.Text != "" {
-		details["text"] = n.Text
+		details[fieldText] = n.Text
 	}
 	if d := n.Deployment; d != nil {
 		details["version"] = d.Version
@@ -74,7 +74,7 @@ func (p *PagerDuty) Deliver(ctx context.Context, n *Notification) error {
 		},
 	}
 	if n.URL != "" {
-		payload["links"] = []map[string]string{{"href": n.URL, "text": "Details"}}
+		payload["links"] = []map[string]string{{"href": n.URL, fieldText: "Details"}}
 	}
 	return p.client.postJSON(ctx, p.opts.Name, p.opts.URL+"/v2/change/enqueue", nil, payload)
 }

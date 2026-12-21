@@ -52,7 +52,7 @@ func attributeValue(record sdklog.Record, key attribute.Key) (string, bool) {
 	found := false
 	record.WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == key {
-			value = kv.Value.Emit()
+			value = kv.Value.String()
 			found = true
 			return false
 		}

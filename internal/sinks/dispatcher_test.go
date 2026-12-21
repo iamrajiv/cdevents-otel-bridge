@@ -1,15 +1,18 @@
 /*
 Tests for the dispatcher: successful delivery, retries with a bounded
 number of attempts, permanent errors that stop retries, per-target filters,
-dropping when the queue is full, duplicate results being ignored and a
-Close that respects its deadline. Retry timers are replaced with immediate
-goroutines so the tests never sleep.
+dropping when the queue is full, duplicate results being ignored, and a
+Close that respects its deadline and cancels deliveries in progress. Retry
+timers are replaced with immediate goroutines so the tests never sleep.
+Workers run concurrently, so tests compare delivered kinds without assuming
+an order.
 */
 package sinks
 
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -53,6 +56,29 @@ func (f *fakeSink) delivered() []*Notification {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]*Notification(nil), f.got...)
+}
+
+type cancelableSink struct {
+	started  chan struct{}
+	canceled chan struct{}
+}
+
+func (s *cancelableSink) Name() string { return "cancelable" }
+
+func (s *cancelableSink) Deliver(ctx context.Context, _ *Notification) error {
+	close(s.started)
+	<-ctx.Done()
+	close(s.canceled)
+	return ctx.Err()
+}
+
+func sortedKinds(notifications []*Notification) []string {
+	kinds := make([]string, 0, len(notifications))
+	for _, n := range notifications {
+		kinds = append(kinds, n.Kind)
+	}
+	slices.Sort(kinds)
+	return kinds
 }
 
 func immediate(_ time.Duration, fn func()) { go fn() }
@@ -208,11 +234,11 @@ func TestDispatcherFilters(t *testing.T) {
 	if got := production.delivered(); len(got) != 3 {
 		t.Fatalf("production sink should receive the production deployment and both incidents, got %d", len(got))
 	}
-	if got := incidents.delivered(); len(got) != 2 || got[0].Kind != KindIncident || got[1].Kind != KindIncidentResolved {
-		t.Fatalf("incident sink should receive both incident kinds, got %+v", got)
+	if got := sortedKinds(incidents.delivered()); !slices.Equal(got, []string{KindIncident, KindIncidentResolved}) {
+		t.Fatalf("incident sink should receive both incident kinds, got %v", got)
 	}
-	if got := everything.delivered(); len(got) != 5 || got[4].Kind != KindEvent {
-		t.Fatalf("catch-all sink should receive all five notifications including the raw event, got %d", len(got))
+	if got := sortedKinds(everything.delivered()); !slices.Equal(got, []string{KindDeployment, KindDeployment, KindEvent, KindIncident, KindIncidentResolved}) {
+		t.Fatalf("catch-all sink should receive all five notifications including the raw event, got %v", got)
 	}
 }
 
@@ -262,6 +288,29 @@ func TestDispatcherCloseHonorsDeadline(t *testing.T) {
 	close(sink.block)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline error, got %v", err)
+	}
+}
+
+func TestDispatcherCloseCancelsDeliveriesInProgress(t *testing.T) {
+	sink := &cancelableSink{started: make(chan struct{}), canceled: make(chan struct{})}
+	m := metrics.New()
+	d := New(Config{Workers: 1}, []Target{{Sink: sink, Timeout: time.Minute}}, WithMetrics(m), WithAfterFunc(immediate))
+	d.Dispatch(context.Background(), deploymentResult("checkout", "production", "v2.4.0"))
+	<-sink.started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := d.Close(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline error, got %v", err)
+	}
+	select {
+	case <-sink.canceled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("close should cancel the delivery in progress")
+	}
+	d.workers.Wait()
+	if counter(t, m, "cancelable", ResultDropped) != 1 || counter(t, m, "cancelable", ResultRetried) != 0 {
+		t.Fatalf("a canceled delivery should be dropped, not retried: dropped=%v retried=%v", counter(t, m, "cancelable", ResultDropped), counter(t, m, "cancelable", ResultRetried))
 	}
 }
 

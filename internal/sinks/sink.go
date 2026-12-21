@@ -30,6 +30,10 @@ const (
 	contentTypeJSON  = "application/json"
 	defaultTimeout   = 10 * time.Second
 	maxErrorBodySize = 512
+
+	fieldText        = "text"
+	fieldService     = "service"
+	fieldEnvironment = "environment"
 )
 
 var ErrPermanent = errors.New("permanent delivery failure")

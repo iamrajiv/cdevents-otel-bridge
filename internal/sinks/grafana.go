@@ -42,9 +42,9 @@ func (g *Grafana) Name() string { return g.opts.Name }
 
 func (g *Grafana) Deliver(ctx context.Context, n *Notification) error {
 	payload := map[string]any{
-		"time": n.Timestamp.UnixMilli(),
-		"tags": n.Tags,
-		"text": annotationText(n),
+		"time":    n.Timestamp.UnixMilli(),
+		"tags":    n.Tags,
+		fieldText: annotationText(n),
 	}
 	if n.Kind == KindIncidentResolved && n.Incident != nil && !n.Incident.DetectedAt.IsZero() {
 		payload["time"] = n.Incident.DetectedAt.UnixMilli()

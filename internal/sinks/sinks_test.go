@@ -230,7 +230,7 @@ func TestBuildCreatesEveryType(t *testing.T) {
 	if len(targets) != len(specs) {
 		t.Fatalf("expected %d targets, got %d", len(specs), len(targets))
 	}
-	names := []string{}
+	names := make([]string, 0, len(targets))
 	for _, target := range targets {
 		names = append(names, target.Sink.Name())
 	}

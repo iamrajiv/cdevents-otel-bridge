@@ -11,8 +11,11 @@ error is permanent. When the queue is full the job is dropped and counted
 rather than making the producer wait.
 
 Close stops accepting work, waits for queued jobs and pending retries to
-finish (bounded by the context), stops the workers and closes every sink
-that holds resources. The outcome of every delivery attempt is recorded in
+finish, stops the workers and closes every sink that holds resources. The
+context bounds the whole wait: when it expires, deliveries in progress are
+canceled and counted as dropped, and Close returns an error with the number
+of undelivered notifications instead of waiting for a stuck sink. The
+outcome of every delivery attempt is recorded in
 bridge_sink_deliveries_total{sink,result} with result delivered, retried,
 failed or dropped.
 */
@@ -21,6 +24,7 @@ package sinks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -84,6 +88,8 @@ type Dispatcher struct {
 	targets   []Target
 	queue     chan job
 	done      chan struct{}
+	baseCtx   context.Context
+	cancel    context.CancelFunc
 	workers   sync.WaitGroup
 	metrics   *metrics.Metrics
 	logger    *slog.Logger
@@ -122,11 +128,14 @@ func WithAfterFunc(afterFunc func(time.Duration, func())) Option {
 
 func New(cfg Config, targets []Target, opts ...Option) *Dispatcher {
 	cfg = cfg.withDefaults()
+	baseCtx, cancel := context.WithCancel(context.Background())
 	d := &Dispatcher{
 		cfg:     cfg,
 		targets: targets,
 		queue:   make(chan job, cfg.QueueSize),
 		done:    make(chan struct{}),
+		baseCtx: baseCtx,
+		cancel:  cancel,
 		metrics: metrics.New(),
 		logger:  slog.Default(),
 		afterFunc: func(delay time.Duration, fn func()) {
@@ -212,7 +221,7 @@ func (d *Dispatcher) process(j job) {
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(d.baseCtx, timeout)
 	err := j.target.Sink.Deliver(ctx, j.n)
 	cancel()
 
@@ -220,6 +229,14 @@ func (d *Dispatcher) process(j job) {
 	if err == nil {
 		d.metrics.SinkDelivery(name, ResultDelivered)
 		d.logger.Debug("notification delivered", "sink", name, "kind", j.n.Kind, "event_id", j.n.EventID(), "attempt", j.attempt)
+		d.finish()
+		return
+	}
+
+	if d.baseCtx.Err() != nil {
+		d.metrics.SinkDelivery(name, ResultDropped)
+		d.logger.Warn("notification dropped at shutdown",
+			"sink", name, "kind", j.n.Kind, "event_id", j.n.EventID(), "attempt", j.attempt, "error", err)
 		d.finish()
 		return
 	}
@@ -259,31 +276,14 @@ func (d *Dispatcher) Close(ctx context.Context) error {
 	d.closed = true
 	d.mu.Unlock()
 
-	ticker := time.NewTicker(closePollInterval)
-	defer ticker.Stop()
-	var waitErr error
-wait:
-	for {
-		d.mu.Lock()
-		pending := d.pending
-		d.mu.Unlock()
-		if pending == 0 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			waitErr = ctx.Err()
-			break wait
-		case <-ticker.C:
-		}
-	}
-
-	close(d.done)
-	d.workers.Wait()
-
 	var errs []error
-	if waitErr != nil {
-		errs = append(errs, waitErr)
+	drainErr := d.drain(ctx)
+	d.cancel()
+	close(d.done)
+	if drainErr != nil {
+		errs = append(errs, drainErr)
+	} else {
+		d.workers.Wait()
 	}
 	for _, target := range d.targets {
 		if closer, ok := target.Sink.(Closer); ok {
@@ -293,4 +293,22 @@ wait:
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (d *Dispatcher) drain(ctx context.Context) error {
+	ticker := time.NewTicker(closePollInterval)
+	defer ticker.Stop()
+	for {
+		d.mu.Lock()
+		pending := d.pending
+		d.mu.Unlock()
+		if pending == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%d notifications undelivered: %w", pending, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
