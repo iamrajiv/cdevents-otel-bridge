@@ -31,6 +31,17 @@ All notable changes to this project are documented here. The format follows
   notification-controller events and a flat `simple` JSON shape, with
   deterministic event ids so redeliveries deduplicate and failed deployments
   recorded as changes; Argo CD and Flux example manifests.
+- Sinks that push deployments, rollbacks, failed deployments, removals,
+  incidents and changes to Grafana annotations, Honeycomb markers, OTLP log
+  records, Slack, PagerDuty Change Events, a signed generic webhook and
+  CDEvents consumers (CloudEvents binary mode). Per-sink filters by event
+  kind, service and environment; a bounded queue and worker pool so
+  ingestion never waits; retries with exponential backoff that skip
+  permanent errors; a shutdown bounded by the graceful shutdown timeout;
+  `bridge_sink_deliveries_total{sink,result}` and `bridge_sink_queue_depth`
+  metrics; configuration under `sinks` or through `BRIDGE_GRAFANA_URL`,
+  `BRIDGE_SLACK_WEBHOOK_URL`, `BRIDGE_SINK_WEBHOOK_URL` and
+  `BRIDGE_SINK_OTLP_ENDPOINT`. See `docs/sinks.md`.
 - Storage records for incidents, non-deployment changes, service
   dependencies, release-gate validations and scheduled impact analyses, all
   tenant-scoped, on both the memory and Redis backends; `cdevents_duplicate_total`

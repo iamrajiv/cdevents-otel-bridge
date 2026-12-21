@@ -1,5 +1,7 @@
 # Default configuration. Every key can be overridden with a BRIDGE_* environment
-# variable; see docs/configuration.md for the full reference.
+# variable; see docs/configuration.md for the full reference. No sinks are
+# configured here; docs/sinks.md shows how to add Grafana, Slack, PagerDuty and
+# the other destinations under a sinks section.
 server:
   host: "0.0.0.0"
   port: 8080

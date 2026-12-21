@@ -51,6 +51,15 @@ auth:
     - name: github
       scheme: github-sha256 # github-sha256 | generic-sha256 | gitlab-token
       secretEnv: GITHUB_WEBHOOK_SECRET
+
+sinks:
+  queueSize: 1024           # notifications waiting for delivery, all sinks together
+  workers: 4                # parallel deliveries
+  maxAttempts: 5            # attempts per notification, including the first
+  targets:                  # see docs/sinks.md for every type and field
+    - type: slack
+      urlEnv: SLACK_WEBHOOK_URL
+      events: [deployment, rollback, incident]
 ```
 
 ## Reference
@@ -71,6 +80,10 @@ auth:
 | `otel.legacyAttributes` | `BRIDGE_OTEL_LEGACY_ATTRIBUTES` | `false` | Also emit `deployment.version`, `deployment.commit` and the other pre-convention names on the bridge's own spans |
 | `log.level` | `BRIDGE_LOG_LEVEL` | `info` | |
 | `log.format` | `BRIDGE_LOG_FORMAT` | `json` | `text` is easier to read locally |
+| `sinks.queueSize` | | `1024` | Notifications waiting for delivery, shared by all sinks; when full, new ones are dropped and counted |
+| `sinks.workers` | | `4` | Deliveries in parallel |
+| `sinks.maxAttempts` | | `5` | Attempts per notification, including the first |
+| `sinks.targets` | `BRIDGE_GRAFANA_URL`, `BRIDGE_SLACK_WEBHOOK_URL`, `BRIDGE_SINK_WEBHOOK_URL`, `BRIDGE_SINK_OTLP_ENDPOINT` | none | Where to send deployments, incidents and other events; see [Sinks](#sinks) |
 
 Non-numeric `BRIDGE_PORT` or `BRIDGE_REDIS_TTL`, and non-boolean
 `BRIDGE_OTEL_ENABLED` or `BRIDGE_OTEL_INSECURE`, are startup errors.
@@ -99,6 +112,25 @@ Rules:
   `X-Gitlab-Token`.
 - `/api/v1/health` and `/metrics` are always open.
 
+## Sinks
+
+Sinks send what the bridge learns to Grafana, Honeycomb, any OTLP backend,
+Slack, PagerDuty, a signed webhook or another CDEvents consumer. Each entry in
+`sinks.targets` names a `type`, its credentials and optional filters by event
+kind, service and environment. [docs/sinks.md](sinks.md) describes every type,
+field, payload and the delivery and retry behavior.
+
+| Environment variable | Adds |
+|----------------------|------|
+| `BRIDGE_GRAFANA_URL`, with optional `BRIDGE_GRAFANA_TOKEN` | A Grafana annotation sink named `grafana-env` |
+| `BRIDGE_SLACK_WEBHOOK_URL` | A Slack sink named `slack-env` |
+| `BRIDGE_SINK_WEBHOOK_URL`, with optional `BRIDGE_SINK_WEBHOOK_SECRET` | A signed webhook sink named `webhook-env` |
+| `BRIDGE_SINK_OTLP_ENDPOINT` | An OTLP log sink named `otlp-env` (gRPC, plain text unless the endpoint is an `https://` URL) |
+
+These add to the sinks in the file rather than replacing them. Sink URLs,
+tokens and secrets in the file can also be read from the environment with
+`urlEnv`, `tokenEnv` and `secretEnv`.
+
 ## Fixed behavior
 
 These are not configurable:
@@ -106,7 +138,10 @@ These are not configurable:
 - HTTP server timeouts: 10 s read header, 30 s read, 30 s write, 120 s idle.
 - Request body limit: 1 MiB.
 - Rate limiter memory: at most 10,000 client buckets; idle clients are forgotten after 10 minutes.
-- Graceful shutdown timeout on SIGINT/SIGTERM: 15 s.
+- Graceful shutdown timeout on SIGINT/SIGTERM: 15 s, shared by the HTTP
+  server and the sink deliveries still in progress.
+- Sink retry backoff: 0.5 s, doubling up to 30 s, with ±20% jitter.
+- Default sink delivery timeout: 10 s per attempt (override per sink with `timeout`).
 - Health check storage timeout: 2 s.
 - Chain traversal limits: 32 link hops, 256 events.
 

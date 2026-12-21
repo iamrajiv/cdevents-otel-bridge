@@ -22,11 +22,15 @@ Connecting the two is manual work, done under pressure, every time.
    (in memory for development, Redis for production).
 3. **Enriches traces.** A small OpenTelemetry span processor (`pkg/otelbridge`)
    asks the bridge for a service's deployment and stamps
-   `deployment.version`, `deployment.commit`, `deployment.environment`,
-   `deployment.pipeline_id` and friends onto every span that service emits.
+   `artifact.version`, `vcs.ref.head.revision`, `deployment.environment.name`,
+   `cicd.pipeline.run.id` and the other semantic-convention attributes onto
+   every span that service emits.
 4. **Reconstructs event chains** from CDEvents links and chain ids, so an
    incident can be walked back to the pipeline run and the merged commit
    (`GET /api/v1/chain/{eventId}`).
+5. **Tells the tools you already use.** Deployments and incidents become
+   Grafana annotations, Honeycomb markers, OTLP log records, Slack messages,
+   PagerDuty Change Events, signed webhooks or CDEvents for another consumer.
 
 ```
  CI/CD tools                          Bridge                              Your services
@@ -65,9 +69,10 @@ curl -s localhost:8081/hello
 open http://localhost:16686
 ```
 
-Every `sample-app` span in Jaeger carries `deployment.version=v1.0.0`,
-`deployment.commit=abc123def456`, `deployment.environment=production` and the
-pipeline and repository that produced it. `make demo-clean` stops everything.
+Every `sample-app` span in Jaeger carries `artifact.version=v1.0.0`,
+`vcs.ref.head.revision=abc123def456`, `deployment.environment.name=production`
+and the pipeline and repository that produced it. `make demo-clean` stops
+everything.
 
 `./scripts/demo.sh` does all of the above in one go, including a few sample
 requests, and prints the chain at the end.
@@ -164,6 +169,7 @@ Settings come from built-in defaults, an optional YAML file (`-config`), and
 | `BRIDGE_READ_API_KEYS` | | Comma-separated keys allowed to query |
 | `BRIDGE_GITHUB_WEBHOOK_SECRET`, `BRIDGE_WEBHOOK_SECRET`, `BRIDGE_GITLAB_WEBHOOK_TOKEN` | | Accept signed webhooks instead of an API key |
 | `BRIDGE_RATE_LIMIT_RPS` | `0` | Per-client requests per second, `0` disables |
+| `BRIDGE_GRAFANA_URL`, `BRIDGE_SLACK_WEBHOOK_URL`, `BRIDGE_SINK_WEBHOOK_URL`, `BRIDGE_SINK_OTLP_ENDPOINT` | | Add a sink without a configuration file; see [docs/sinks.md](docs/sinks.md) |
 
 Until a key or secret is configured the API is open, and the bridge logs a
 warning at startup. Everything else is in
@@ -207,6 +213,36 @@ curl -X POST http://localhost:8080/api/v1/events -H 'Content-Type: application/j
 }'
 ```
 
+## Sending deployments to Grafana, Slack and more
+
+Sinks push each deployment, rollback and incident to the places your team
+already looks. One environment variable is enough for the common ones:
+
+```bash
+BRIDGE_GRAFANA_URL=http://grafana:3000 BRIDGE_GRAFANA_TOKEN=glsa_... ./bin/bridge
+```
+
+or, in the configuration file, with filters:
+
+```yaml
+sinks:
+  targets:
+    - type: grafana
+      url: http://grafana:3000
+      tokenEnv: GRAFANA_TOKEN
+      events: [deployment, rollback]
+      environments: [production]
+    - type: slack
+      urlEnv: SLACK_WEBHOOK_URL
+      events: [incident, incident_resolved]
+```
+
+Supported: Grafana annotations, Honeycomb markers, OTLP log records for any
+OpenTelemetry backend, Slack, PagerDuty Change Events, a signed generic
+webhook and CDEvents (CloudEvents binary mode). Deliveries are queued and
+retried in the background, so a slow third party never delays ingestion.
+[docs/sinks.md](docs/sinks.md) covers every type, field and payload.
+
 ## Development
 
 ```bash
@@ -228,10 +264,15 @@ code. [CONTRIBUTING.md](CONTRIBUTING.md) has the full list of conventions.
 
 ```
 cmd/bridge/           entry point, wiring, graceful shutdown
-internal/api/         chi router, handlers, middleware
+internal/api/         chi router, handlers, middleware, authentication, rate limiting
+internal/adapters/    native webhooks (GitHub, GitLab, Argo CD, Flux, simple) to CDEvents
 internal/cdevents/    CDEvent parsing, validation, link normalization, model conversion
+internal/ingest/      the single pipeline: validate, deduplicate, derive, store, dispatch
 internal/storage/     Storage interface, memory and Redis backends
 internal/correlator/  chain reconstruction over stored events and links
+internal/sinks/       delivery to Grafana, Honeycomb, OTLP, Slack, PagerDuty, webhooks, CDEvents
+internal/scm/         repository references and compare URLs
+internal/signature/   HMAC-SHA256 signing and verification
 internal/metrics/     Prometheus metrics
 internal/otel/        the bridge's own tracer provider and storage-backed resolver
 internal/config/      YAML + environment configuration
@@ -239,7 +280,7 @@ pkg/models/           Deployment, Link, EventChain, Incident, PipelineRun
 pkg/otelbridge/       public span processor, HTTP client and cache for applications
 examples/             sample app, mock deployer, CI pipeline snippets
 deployments/          Dockerfile, Docker Compose stack, Kubernetes manifests
-docs/                 architecture, API, configuration, getting started, CI integration
+docs/                 architecture, API, configuration, sinks, getting started, CI integration
 ```
 
 ## Documentation
@@ -248,6 +289,7 @@ docs/                 architecture, API, configuration, getting started, CI inte
 - [Architecture](docs/architecture.md)
 - [API reference](docs/api.md)
 - [Configuration](docs/configuration.md)
+- [Sinks](docs/sinks.md)
 - [CI/CD integration](docs/ci-integration.md)
 
 ## Contributing

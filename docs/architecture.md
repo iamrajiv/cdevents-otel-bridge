@@ -27,6 +27,8 @@ OpenTelemetry SDK inside your applications.
 │  internal/correlator   BFS over links + chainId union → EventChain + RootCause │
 │  internal/metrics      Prometheus registry                                     │
 │  internal/otel         bridge's own tracer provider + storage-backed resolver  │
+│  internal/sinks        queue + retries → Grafana | Honeycomb | OTLP | Slack |  │
+│                        PagerDuty | signed webhook | CDEvents                   │
 └──────────┬────────────────────────────────────────────────┬────────────────────┘
            │ GET /api/v1/deployments/{service}               │ OTLP (bridge spans)
            ▼                                                 ▼
@@ -116,6 +118,27 @@ A private Prometheus registry (so tests can create several servers) exposing
 `cdevents_received_total{type}`, `cdevents_rejected_total{reason}` and
 `cdevents_processing_duration_seconds`, plus the Go and process collectors.
 
+### `internal/sinks`
+
+Pushes what the bridge learns to the tools teams already watch: Grafana
+annotations, Honeycomb markers, OTLP log records, Slack, PagerDuty Change
+Events, a signed generic webhook and CDEvents consumers.
+
+- `FromResult` turns each ingest result into one `Notification` with a kind
+  (`deployment`, `rollback`, `incident`, ...), service, environment, title,
+  text, tags and link, so sinks never interpret CDEvents themselves.
+- The `Dispatcher` matches every notification against each target's filters
+  (kinds, services, environments) and queues one job per match. A fixed pool
+  of workers delivers jobs with a per-target timeout; failures are retried
+  with exponential backoff on a timer, so a waiting retry never holds a
+  worker. A full queue drops the job instead of blocking ingestion.
+- `Close` drains the queue within the shutdown deadline, then cancels
+  deliveries still in progress so a stuck third party cannot delay shutdown.
+- Each sink type is a small `Sink` implementation over a shared HTTP client;
+  4xx responses other than 408 and 429 are permanent and never retried.
+
+Configuration and payloads are described in [sinks.md](sinks.md).
+
 ### `internal/otel`
 
 The bridge's own tracing: an OTLP/gRPC exporter, a resource with the service
@@ -143,7 +166,12 @@ service per cache period.
 ## Data flows
 
 **Ingest**: request → 1 MiB limit → `Parse` → `Validate` → (deployment event?
-`SaveDeployment`) → `SaveEvent` → metrics → `201`.
+`SaveDeployment`) → `SaveEvent` → metrics → `Dispatch` to sinks (queued, never
+waits) → `201`.
+
+**Notify**: a worker takes a job → the sink renders and delivers it within the
+target's timeout → on a retryable failure the job is queued again after a
+backoff → every outcome is counted in `bridge_sink_deliveries_total`.
 
 **Enrich**: span starts in your app → processor reads `service.name` →
 `CachedResolver` → (`Client` → `GET /api/v1/deployments/{service}` when the
@@ -167,12 +195,14 @@ list with summaries and commits → root cause.
   reachable through chains.
 - **Storage is the only state.** No in-process indexes or graphs; every
   replica answers the same questions from the same Redis.
-- **Small surface.** No auth, rate limiting or multi-tenancy; those belong to
-  the ingress in front of the bridge.
+- **Sinks never slow ingestion.** Deliveries are queued and retried in the
+  background. A slow or failing third party costs a dropped notification,
+  never a rejected or delayed event.
 
 ## Limits and non-goals
 
-- One bridge per environment or per organization; there is no tenant concept.
+- Sink deliveries are queued in memory only: notifications still queued when
+  the bridge stops are lost, and the shutdown log reports how many.
 - Memory storage is unbounded; use Redis with a TTL for long-running instances.
 - Chains stop at 32 hops or 256 events.
 - The bridge does not create spans for CDEvents themselves; it enriches the
